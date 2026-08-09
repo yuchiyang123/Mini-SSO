@@ -249,6 +249,7 @@ namespace Mini_SSO.Controllers
                     HttpOnly = true,
                     Secure = Request.IsHttps,
                     SameSite = SameSiteMode.Lax,
+                    Domain = GetCookieDomain(),
                 }
             );
         }
@@ -268,8 +269,18 @@ namespace Mini_SSO.Controllers
                     // 限縮到 /api/auth/* 才會帶上這個 cookie，減少不必要的曝露面。
                     Path = RefreshCookiePath,
                     Expires = DateTimeOffset.UtcNow.AddDays(refreshDays),
+                    Domain = GetCookieDomain(),
                 }
             );
+        }
+
+        // 未設定時回傳 null（CookieOptions.Domain 預設行為，只回傳給發出 Cookie 的
+        // 那個 host，本機開發不受影響）；設定後可讓同一個父網域下的其他子網域
+        // （例如 Travel-Matching 的 API）收到這個 Cookie，達到跨服務共用登入狀態。
+        private string? GetCookieDomain()
+        {
+            var domain = configuration["Cookie:Domain"];
+            return string.IsNullOrWhiteSpace(domain) ? null : domain;
         }
 
         private string GetClientIp() =>
