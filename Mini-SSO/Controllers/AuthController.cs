@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Mini_SSO.Common.Enums;
 using Mini_SSO.Common.Filters;
 using Mini_SSO.Model.Dtos;
@@ -180,6 +181,7 @@ namespace Mini_SSO.Controllers
         /// </summary>
         [HttpPost("resend-confirmation")]
         [ApiAntiforgery]
+        [EnableRateLimiting("email")]
         public async Task<IActionResult> ResendConfirmation([FromBody] ResendConfirmationDto dto)
         {
             await service.ResendEmailConfirmationAsync(dto.UserName);
@@ -187,28 +189,74 @@ namespace Mini_SSO.Controllers
         }
 
         /// <summary>
-        /// 寄一組忘記密碼驗證碼到註冊信箱。帳號不存在、或是純 SSO 帳號（沒有密碼）
-        /// 都一樣回 200，不透露帳號是否存在——避免被拿來枚舉帳號。
+        /// 寄一封忘記密碼信到註冊信箱（連結，不是驗證碼）。帳號不存在、或是純 SSO
+        /// 帳號（沒有密碼）都一樣回 200，不透露帳號是否存在——避免被拿來枚舉帳號。
         /// </summary>
         [HttpPost("forgot-password")]
         [ApiAntiforgery]
+        [EnableRateLimiting("email")]
         public async Task<IActionResult> ForgotPassword([FromBody] ForgotPasswordDto dto)
         {
-            await service.ForgotPasswordAsync(dto.UserName);
+            var redirectBase = ResolveRedirectBaseUrl(dto.RedirectBaseUrl);
+            if (redirectBase is null)
+            {
+                // 網域不在白名單內——直接拒絕，不寄信。這裡不算帳號枚舉風險，因為
+                // 判斷的是網域合不合法，跟帳號存不存在無關。
+                return BadRequest(new { title = "Invalid redirect URL" });
+            }
+
+            await service.ForgotPasswordAsync(dto.UserName, redirectBase);
+            return Ok();
+        }
+
+        // 只接受跟 Cors:AllowedOrigins 白名單裡完全相符的網域，避免忘記密碼信裡的
+        // 連結被拿來做開放重導向（open redirect）攻擊——沒有這道檢查的話，任何人都
+        // 能自己組一個 forgot-password 請求，叫 Mini-SSO 寄一封「看起來正常」但連結
+        // 導去釣魚網站的信。
+        private string? ResolveRedirectBaseUrl(string redirectBaseUrl)
+        {
+            var allowedOrigins = (configuration["Cors:AllowedOrigins"] ?? string.Empty).Split(
+                ',',
+                StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries
+            );
+
+            if (!Uri.TryCreate(redirectBaseUrl, UriKind.Absolute, out var uri))
+            {
+                return null;
+            }
+
+            var origin = $"{uri.Scheme}://{uri.Authority}";
+            return allowedOrigins.Contains(origin, StringComparer.OrdinalIgnoreCase) ? origin : null;
+        }
+
+        /// <summary>
+        /// 使用者點開忘記密碼信裡的連結時，前端載入頁面應該先呼叫這支，把 token 從
+        /// 「24 小時內有效」縮短成「5 分鐘內要完成」，也用來讓前端知道要不要顯示
+        /// 設定新密碼的表單。
+        /// </summary>
+        [HttpPost("reset-password/activate")]
+        [ApiAntiforgery]
+        public async Task<IActionResult> ActivateResetPassword([FromBody] ActivateResetPasswordDto dto)
+        {
+            var ok = await service.ActivatePasswordResetTokenAsync(dto.Token);
+            if (!ok)
+            {
+                return BadRequest(new { title = "連結無效或已過期" });
+            }
             return Ok();
         }
 
         /// <summary>
-        /// 用忘記密碼驗證碼設定新密碼。
+        /// 用忘記密碼信裡的 token 設定新密碼。
         /// </summary>
         [HttpPost("reset-password")]
         [ApiAntiforgery]
         public async Task<IActionResult> ResetPassword([FromBody] ResetPasswordDto dto)
         {
-            var ok = await service.ResetPasswordAsync(dto.UserName, dto.Code, dto.NewPassword);
+            var ok = await service.ResetPasswordAsync(dto.Token, dto.NewPassword);
             if (!ok)
             {
-                return BadRequest(new { title = "驗證碼錯誤或已過期" });
+                return BadRequest(new { title = "連結無效或已過期" });
             }
             return Ok();
         }

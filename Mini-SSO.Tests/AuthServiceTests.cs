@@ -49,6 +49,14 @@ public class AuthServiceTests
     private static AuthService CreateService(AuthContext context) =>
         new(context, CreateConfig(), CreateTokenStore(), CreateEmailService());
 
+    // Overload for tests that need to reach into Redis (via the same TokenStore
+    // instance) between two AuthService calls — e.g. store a reset token directly,
+    // then exercise ActivatePasswordResetTokenAsync/ResetPasswordAsync against it,
+    // without needing ForgotPasswordAsync to hand the token back (it deliberately
+    // doesn't — the token only ever leaves the server inside the emailed link).
+    private static AuthService CreateService(AuthContext context, TokenStore tokenStore) =>
+        new(context, CreateConfig(), tokenStore, CreateEmailService());
+
     private static async Task<Users> SeedPasswordUserAsync(
         AuthContext context,
         string userName = "admin",
@@ -397,7 +405,7 @@ public class AuthServiceTests
         using var context = CreateContext();
         var service = CreateService(context);
 
-        await service.ForgotPasswordAsync("does-not-exist");
+        await service.ForgotPasswordAsync("does-not-exist", "https://example.com");
     }
 
     [Fact]
@@ -408,27 +416,129 @@ public class AuthServiceTests
         await context.SaveChangesAsync();
         var service = CreateService(context);
 
-        // No password to reset — must not send a reset code for it either.
-        await service.ForgotPasswordAsync("sso-only");
+        // No password to reset — must not send a reset link for it either.
+        await service.ForgotPasswordAsync("sso-only", "https://example.com");
     }
 
     [Fact]
-    public async Task ResetPasswordAsync_WrongCode_ReturnsFalse()
-    {
-        using var context = CreateContext();
-        await SeedPasswordUserAsync(context, userName: "resetme");
-        var service = CreateService(context);
-
-        Assert.False(await service.ResetPasswordAsync("resetme", "000000", "NewP@ss123"));
-    }
-
-    [Fact]
-    public async Task ResetPasswordAsync_UnknownUser_ReturnsFalse()
+    public async Task ActivatePasswordResetTokenAsync_UnknownToken_ReturnsFalse()
     {
         using var context = CreateContext();
         var service = CreateService(context);
 
-        Assert.False(await service.ResetPasswordAsync("does-not-exist", "000000", "NewP@ss123"));
+        Assert.False(await service.ActivatePasswordResetTokenAsync("does-not-exist"));
+    }
+
+    [Fact]
+    public async Task ActivatePasswordResetTokenAsync_ValidToken_ReturnsTrue()
+    {
+        using var context = CreateContext();
+        var user = await SeedPasswordUserAsync(context, userName: "activateme");
+        var tokenStore = CreateTokenStore();
+        await tokenStore.StorePasswordResetTokenAsync("tok-123", user.UserId, TimeSpan.FromHours(24));
+        var service = CreateService(context, tokenStore);
+
+        Assert.True(await service.ActivatePasswordResetTokenAsync("tok-123"));
+    }
+
+    [Fact]
+    public async Task ResetPasswordAsync_UnknownToken_ReturnsFalse()
+    {
+        using var context = CreateContext();
+        var service = CreateService(context);
+
+        Assert.False(await service.ResetPasswordAsync("does-not-exist", "NewP@ss123"));
+    }
+
+    [Fact]
+    public async Task ResetPasswordAsync_ValidToken_UpdatesPasswordAndIsSingleUse()
+    {
+        using var context = CreateContext();
+        var user = await SeedPasswordUserAsync(context, userName: "resetme", emailConfirmed: false);
+        var tokenStore = CreateTokenStore();
+        await tokenStore.StorePasswordResetTokenAsync("tok-456", user.UserId, TimeSpan.FromHours(24));
+        var service = CreateService(context, tokenStore);
+
+        Assert.True(await service.ResetPasswordAsync("tok-456", "NewP@ss123"));
+
+        var updated = await context.Users.SingleAsync(u => u.UserName == "resetme");
+        var hasher = new PasswordHasher<Users>();
+        Assert.NotEqual(
+            PasswordVerificationResult.Failed,
+            hasher.VerifyHashedPassword(updated, updated.PasswordHash!, "NewP@ss123")
+        );
+        // Resetting a password implicitly proves the registered email is reachable.
+        Assert.True(updated.EmailConfirmed);
+
+        // Token is single-use — a second attempt with the same token must fail.
+        Assert.False(await service.ResetPasswordAsync("tok-456", "AnotherP@ss1"));
+    }
+
+    [Fact]
+    public async Task ResetPasswordAsync_WeakPassword_ThrowsDomainValidationException()
+    {
+        using var context = CreateContext();
+        var user = await SeedPasswordUserAsync(context, userName: "weakpw");
+        var tokenStore = CreateTokenStore();
+        await tokenStore.StorePasswordResetTokenAsync("tok-789", user.UserId, TimeSpan.FromHours(24));
+        var service = CreateService(context, tokenStore);
+
+        // No letter, so it fails policy even though it's "long enough" numerically.
+        await Assert.ThrowsAsync<DomainValidationException>(
+            () => service.ResetPasswordAsync("tok-789", "123456")
+        );
+    }
+
+    [Theory]
+    [InlineData("short1")] // < 6 chars would fail length, this is exactly the boundary and valid
+    [InlineData("abcdef")]
+    public async Task CreateUserAsync_ValidPassword_Succeeds(string password)
+    {
+        using var context = CreateContext();
+        var service = CreateService(context);
+
+        await service.CreateUserAsync(
+            new CreateUserDto { UserName = $"valid-{password}", Password = password, Email = $"{password}@test.com" }
+        );
+
+        Assert.True(await context.Users.AnyAsync(u => u.UserName == $"valid-{password}"));
+    }
+
+    [Theory]
+    [InlineData("abc12")] // 5 chars, too short
+    [InlineData("123456")] // no letter
+    [InlineData("")]
+    public async Task CreateUserAsync_WeakPassword_ThrowsDomainValidationException(string password)
+    {
+        using var context = CreateContext();
+        var service = CreateService(context);
+
+        await Assert.ThrowsAsync<DomainValidationException>(
+            () =>
+                service.CreateUserAsync(
+                    new CreateUserDto { UserName = "weakpwuser", Password = password, Email = "weak@test.com" }
+                )
+        );
+    }
+
+    [Fact]
+    public async Task ConfirmEmailAsync_TooManyWrongAttempts_RevokesCode()
+    {
+        using var context = CreateContext();
+        var user = await SeedPasswordUserAsync(context, userName: "bruteforce", emailConfirmed: false);
+        var tokenStore = CreateTokenStore();
+        await tokenStore.StoreEmailConfirmCodeAsync(user.UserId, "555555", TimeSpan.FromMinutes(30));
+        var service = CreateService(context, tokenStore);
+
+        // 5 wrong guesses should exhaust the attempt budget...
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.False(await service.ConfirmEmailAsync("bruteforce", "000000"));
+        }
+
+        // ...so even the *correct* code no longer works — it's been revoked,
+        // forcing a resend instead of letting the guessing continue indefinitely.
+        Assert.False(await service.ConfirmEmailAsync("bruteforce", "555555"));
     }
 
     [Fact]

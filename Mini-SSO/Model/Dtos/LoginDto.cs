@@ -27,12 +27,21 @@
     public class ForgotPasswordDto
     {
         public required string UserName { get; set; }
+
+        // The calling frontend's own origin (e.g. https://j-learning.matthewyu.uk) —
+        // the emailed reset link points back here. Validated against
+        // Cors:AllowedOrigins server-side; never trusted blindly.
+        public required string RedirectBaseUrl { get; set; }
+    }
+
+    public class ActivateResetPasswordDto
+    {
+        public required string Token { get; set; }
     }
 
     public class ResetPasswordDto
     {
-        public required string UserName { get; set; }
-        public required string Code { get; set; }
+        public required string Token { get; set; }
         public required string NewPassword { get; set; }
     }
 }

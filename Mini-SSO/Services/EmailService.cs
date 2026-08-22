@@ -20,13 +20,14 @@ namespace Mini_SSO.Services
                 """
             );
 
-        public Task SendPasswordResetAsync(string toEmail, string code) =>
+        public Task SendPasswordResetAsync(string toEmail, string resetUrl) =>
             SendAsync(
                 toEmail,
-                "重設密碼驗證碼",
+                "重設密碼",
                 $"""
-                <p>你（或其他人）要求重設這個帳號的密碼，請在網站上輸入下面這組驗證碼（30 分鐘內有效）：</p>
-                <p style="font-size:28px; font-weight:700; letter-spacing:0.1em;">{code}</p>
+                <p>你（或其他人）要求重設這個帳號的密碼，請點擊下面的連結設定新密碼（24 小時內有效，且只能使用一次；
+                點開後 5 分鐘內要完成設定，逾時要重新申請）：</p>
+                <p><a href="{resetUrl}">{resetUrl}</a></p>
                 <p>如果這不是你本人的操作，忽略這封信即可，你的密碼不會被更改。</p>
                 """
             );

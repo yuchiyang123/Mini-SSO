@@ -2,6 +2,7 @@
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
@@ -215,8 +216,29 @@ namespace Mini_SSO.Services
             return new JwtSecurityTokenHandler().WriteToken(token);
         }
 
+        // 至少 6 碼、至少一個英文字母（不能純數字/純符號）。
+        private static readonly Regex PasswordPolicy = new(
+            @"^(?=.*[A-Za-z]).{6,}$",
+            RegexOptions.Compiled
+        );
+
+        private static void EnsurePasswordPolicy(string password)
+        {
+            if (!PasswordPolicy.IsMatch(password))
+            {
+                throw new DomainValidationException(
+                    new Dictionary<string, string[]>
+                    {
+                        ["Password"] = ["Password must be at least 6 characters and include a letter."],
+                    }
+                );
+            }
+        }
+
         public async Task CreateUserAsync(CreateUserDto userDto)
         {
+            EnsurePasswordPolicy(userDto.Password);
+
             var entity = new Users
             {
                 UserName = userDto.UserName,
@@ -286,9 +308,15 @@ namespace Mini_SSO.Services
             await SendEmailConfirmationAsync(user.UserId, user.Email);
         }
 
+        private const int MaxCodeAttempts = 5;
+
         /// <summary>
         /// 驗證信箱驗證碼；成功會把該使用者的 EmailConfirmed 設成 true 並回傳 true，
         /// 帳號不存在/驗證碼不存在或過期/兩者不相符都回傳 false。
+        ///
+        /// 6 碼數字只有 900,000 種組合，沒有嘗試次數限制的話用腳本硬猜幾小時內就能
+        /// 猜中——跟登入的 IP 鎖定是分開的機制，這裡鎖同一個使用者最多錯 5 次，錯滿
+        /// 就直接把碼作廢，逼對方回頭寄新的一組（而不是無限重試同一組碼）。
         /// </summary>
         public async Task<bool> ConfirmEmailAsync(string userName, string code)
         {
@@ -299,8 +327,18 @@ namespace Mini_SSO.Services
             }
 
             var stored = await tokenStore.GetEmailConfirmCodeAsync(user.UserId);
-            if (stored is null || stored != code)
+            if (stored is null)
             {
+                return false;
+            }
+
+            if (stored != code)
+            {
+                var attempts = await tokenStore.IncrementEmailConfirmAttemptsAsync(user.UserId, CodeTtl);
+                if (attempts >= MaxCodeAttempts)
+                {
+                    await tokenStore.RevokeEmailConfirmCodeAsync(user.UserId);
+                }
                 return false;
             }
 
@@ -310,11 +348,24 @@ namespace Mini_SSO.Services
             return true;
         }
 
+        private static readonly TimeSpan PasswordResetLinkTtl = TimeSpan.FromHours(24);
+        private static readonly TimeSpan PasswordResetActiveTtl = TimeSpan.FromMinutes(5);
+
         /// <summary>
-        /// 寄一組忘記密碼驗證碼。帳號不存在、或是純 SSO 帳號（沒有密碼可重設）都直接
-        /// 回傳，不透露帳號存在與否，也不寄信。
+        /// 寄一封忘記密碼信，內含連結（不是驗證碼）——跟信箱驗證不同，這裡刻意用連結：
+        /// 忘記密碼一定是從某個前端（使用者當下在的那個網站）發起的，所以知道要導回
+        /// 哪裡，不像信箱驗證/OAuth callback 那樣有「同一個 API 服務多個前端、不知道
+        /// 導去哪」的問題。redirectBaseUrl 由前端帶來，但只信任 CORS 白名單裡的網域，
+        /// 避免被拿來做開放重導向（open redirect）攻擊。
+        ///
+        /// 連結 24 小時內有效，但只是「還沒開封」的效期；一旦打開（呼叫
+        /// ActivateResetTokenAsync）就會縮短成 5 分鐘內要送出新密碼，逾時或用過一次
+        /// 就失效，不能重複使用同一個連結。
+        ///
+        /// 帳號不存在、或是純 SSO 帳號（沒有密碼可重設）都直接回傳，不透露帳號是否
+        /// 存在，也不寄信。
         /// </summary>
-        public async Task ForgotPasswordAsync(string userName)
+        public async Task ForgotPasswordAsync(string userName, string redirectBaseUrl)
         {
             var user = await context.Users.FirstOrDefaultAsync(u => u.UserName == userName);
             if (user is null || user.PasswordHash is null)
@@ -322,31 +373,51 @@ namespace Mini_SSO.Services
                 return;
             }
 
-            var code = GenerateCode();
-            await tokenStore.StorePasswordResetCodeAsync(user.UserId, code, CodeTtl);
-            await emailService.SendPasswordResetAsync(user.Email, code);
+            var token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+            await tokenStore.StorePasswordResetTokenAsync(token, user.UserId, PasswordResetLinkTtl);
+
+            var resetUrl = $"{redirectBaseUrl.TrimEnd('/')}/reset-password?token={token}";
+            await emailService.SendPasswordResetAsync(user.Email, resetUrl);
         }
 
         /// <summary>
-        /// 用忘記密碼驗證碼設定新密碼。成功回傳 true；帳號不存在/驗證碼不存在或過期/
-        /// 兩者不相符都回傳 false，不區分原因（避免帳號列舉）。成功後順便把該帳號視為
-        /// 已驗證信箱——驗證碼是寄到註冊信箱的，收得到就等於信箱本來就是對的。
+        /// 使用者點開信裡的連結時呼叫——把 token 從「24 小時內有效」縮短成「5 分鐘內
+        /// 要完成」，回傳 true 代表 token 有效、前端可以顯示設定新密碼的表單。
         /// </summary>
-        public async Task<bool> ResetPasswordAsync(string userName, string code, string newPassword)
+        public async Task<bool> ActivatePasswordResetTokenAsync(string token)
         {
-            var user = await context.Users.FirstOrDefaultAsync(u => u.UserName == userName);
+            var userId = await tokenStore.GetUserIdForPasswordResetTokenAsync(token);
+            if (userId is null)
+            {
+                return false;
+            }
+
+            await tokenStore.StorePasswordResetTokenAsync(token, userId.Value, PasswordResetActiveTtl);
+            return true;
+        }
+
+        /// <summary>
+        /// 用忘記密碼連結裡的 token 設定新密碼。成功回傳 true；token 不存在/過期都
+        /// 回傳 false。成功後 token 立刻作廢（單次使用），並把該帳號視為已驗證
+        /// 信箱——連結是寄到註冊信箱的，點得到就等於信箱本來就是對的。
+        /// </summary>
+        public async Task<bool> ResetPasswordAsync(string token, string newPassword)
+        {
+            EnsurePasswordPolicy(newPassword);
+
+            var userId = await tokenStore.GetUserIdForPasswordResetTokenAsync(token);
+            if (userId is null)
+            {
+                return false;
+            }
+
+            var user = await context.Users.FindAsync(userId.Value);
             if (user is null)
             {
                 return false;
             }
 
-            var stored = await tokenStore.GetPasswordResetCodeAsync(user.UserId);
-            if (stored is null || stored != code)
-            {
-                return false;
-            }
-
-            await tokenStore.RevokePasswordResetCodeAsync(user.UserId);
+            await tokenStore.RevokePasswordResetTokenAsync(token);
             var hasher = new PasswordHasher<Users>();
             user.PasswordHash = hasher.HashPassword(user, newPassword);
             user.EmailConfirmed = true;

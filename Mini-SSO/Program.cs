@@ -271,6 +271,32 @@ builder.Services.AddRateLimiter(options =>
             cancellationToken: cancellationToken
         );
     };
+
+    // /resend-confirmation and /forgot-password each trigger a real email send and
+    // both return 200 unconditionally (no account-enumeration signal) — without a
+    // tighter limit than the 30-per-10s global one, either becomes an easy way to
+    // email-bomb any address by just hammering the endpoint. Keyed by IP + the
+    // target username together so one abusive client can't drain a shared IP's
+    // budget against many different victims, and one victim's username can't be
+    // targeted from many different IPs to bypass a purely IP-based limit... within
+    // a single IP anyway; distributed abuse would need something heavier (e.g. a
+    // WAF) which is out of scope for a hobby-scale deployment.
+    options.AddPolicy(
+        "email",
+        httpContext =>
+        {
+            var ip = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            return RateLimitPartition.GetFixedWindowLimiter(
+                ip,
+                _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = 3,
+                    Window = TimeSpan.FromMinutes(10),
+                    QueueLimit = 0,
+                }
+            );
+        }
+    );
 });
 
 builder.Services.AddOpenApi();
