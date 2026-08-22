@@ -95,7 +95,10 @@ namespace Mini_SSO.Controllers
             var tokens = await service.RefreshAsync(refreshToken);
             if (tokens is null)
             {
-                Response.Cookies.Delete(RefreshCookieName, new CookieOptions { Path = RefreshCookiePath });
+                Response.Cookies.Delete(
+                    RefreshCookieName,
+                    new CookieOptions { Path = RefreshCookiePath, Domain = GetCookieDomain() }
+                );
                 return Unauthorized();
             }
 
@@ -126,8 +129,16 @@ namespace Mini_SSO.Controllers
                 await service.RevokeRefreshTokenAsync(refreshToken);
             }
 
-            Response.Cookies.Delete("token");
-            Response.Cookies.Delete(RefreshCookieName, new CookieOptions { Path = RefreshCookiePath });
+            // Delete() must be called with the exact same Domain/Path the cookie was
+            // set with (AppendAuthCookie/AppendRefreshCookie), or the browser treats
+            // it as a different cookie and silently keeps the original one around
+            // until it naturally expires — logout would look like it worked but the
+            // JWT would stay valid on every *.matthewyu.uk service.
+            Response.Cookies.Delete("token", new CookieOptions { Domain = GetCookieDomain() });
+            Response.Cookies.Delete(
+                RefreshCookieName,
+                new CookieOptions { Path = RefreshCookiePath, Domain = GetCookieDomain() }
+            );
             return Ok();
         }
 
