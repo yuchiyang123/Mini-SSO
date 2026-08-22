@@ -231,13 +231,23 @@ namespace Mini_SSO.Services
                 await context.SaveChangesAsync();
             }
             catch (DbUpdateException ex)
-                when (ex.InnerException is SqlException { Number: 2601 or 2627 }) // 違反唯一性
+                when (ex.InnerException is SqlException { Number: 2601 or 2627 } sqlEx) // 違反唯一性
             {
+                // Both UserName and Email have unique indexes, so this same catch fires
+                // for either — but the two need different messages. SQL Server's error
+                // text names the index (IX_Users_Email vs IX_Users_UserName); relying on
+                // that instead of guessing kept this returning "Username already exists"
+                // for a duplicate *email* until it was caught while testing J-learning's
+                // registration flow.
+                var field = sqlEx.Message.Contains("IX_Users_Email", StringComparison.OrdinalIgnoreCase)
+                    ? nameof(userDto.Email)
+                    : nameof(userDto.UserName);
+                var message = field == nameof(userDto.Email)
+                    ? "Email already in use."
+                    : "Username already exists.";
+
                 throw new DomainValidationException(
-                    new Dictionary<string, string[]>
-                    {
-                        [nameof(userDto.UserName)] = ["Username already exists."],
-                    }
+                    new Dictionary<string, string[]> { [field] = [message] }
                 );
             }
 
