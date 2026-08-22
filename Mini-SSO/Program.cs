@@ -201,6 +201,7 @@ builder.Services.AddStackExchangeRedisCache(options =>
     options.Configuration = builder.Configuration["Redis:ConnectionString"];
 });
 builder.Services.AddSingleton<TokenStore>();
+builder.Services.AddHttpClient<EmailService>();
 
 builder.Services.AddHealthChecks().AddDbContextCheck<AuthContext>();
 

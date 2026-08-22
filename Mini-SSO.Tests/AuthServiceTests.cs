@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Mini_SSO.Common.Enums;
 using Mini_SSO.Common.Exceptions;
@@ -40,14 +41,20 @@ public class AuthServiceTests
     private static TokenStore CreateTokenStore() =>
         new(new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions())));
 
+    // Email:Resend:ApiKey is left unset in CreateConfig(), so SendEmailConfirmationAsync
+    // logs a warning and returns early — no real HTTP call, safe for unit tests.
+    private static EmailService CreateEmailService() =>
+        new(new HttpClient(), CreateConfig(), NullLogger<EmailService>.Instance);
+
     private static AuthService CreateService(AuthContext context) =>
-        new(context, CreateConfig(), CreateTokenStore());
+        new(context, CreateConfig(), CreateTokenStore(), CreateEmailService());
 
     private static async Task<Users> SeedPasswordUserAsync(
         AuthContext context,
         string userName = "admin",
         string password = "admin123",
-        string email = "admin@test.com"
+        string email = "admin@test.com",
+        bool emailConfirmed = true
     )
     {
         var hasher = new PasswordHasher<Users>();
@@ -56,6 +63,7 @@ public class AuthServiceTests
             UserName = userName,
             Email = email,
             PasswordHash = hasher.HashPassword(null!, password),
+            EmailConfirmed = emailConfirmed,
         };
         context.Users.Add(user);
         await context.SaveChangesAsync();
@@ -84,6 +92,36 @@ public class AuthServiceTests
         await Assert.ThrowsAsync<DomainValidationException>(
             () => service.LoginAsync("admin", "wrong-password", "1.2.3.4")
         );
+    }
+
+    [Fact]
+    public async Task LoginAsync_UnconfirmedEmail_ThrowsDomainValidationException()
+    {
+        using var context = CreateContext();
+        await SeedPasswordUserAsync(context, emailConfirmed: false);
+        var service = CreateService(context);
+
+        // Correct password, just not verified yet — must still fail, distinctly
+        // from a wrong-password failure so the frontend can tell them apart.
+        var ex = await Assert.ThrowsAsync<DomainValidationException>(
+            () => service.LoginAsync("admin", "admin123", "1.2.3.4")
+        );
+        Assert.Contains("EmailConfirmed", ex.Errors.Keys);
+    }
+
+    [Fact]
+    public async Task LoginAsync_UnconfirmedEmail_DoesNotCountAsFailedAttempt()
+    {
+        using var context = CreateContext();
+        await SeedPasswordUserAsync(context, emailConfirmed: false);
+        var service = CreateService(context);
+
+        await Assert.ThrowsAsync<DomainValidationException>(
+            () => service.LoginAsync("admin", "admin123", "9.9.9.9")
+        );
+
+        var attempt = await context.LoginAttempts.SingleAsync(a => a.IpAddress == "9.9.9.9");
+        Assert.Equal(0, attempt.FailedCount);
     }
 
     [Fact]
@@ -299,6 +337,34 @@ public class AuthServiceTests
         var user = await context.Users.SingleAsync(u => u.UserName == "newbie");
         Assert.NotNull(user.PasswordHash);
         Assert.NotEqual("P@ssw0rd", user.PasswordHash);
+    }
+
+    [Fact]
+    public async Task CreateUserAsync_NewAccountStartsUnconfirmed()
+    {
+        using var context = CreateContext();
+        var service = CreateService(context);
+
+        await service.CreateUserAsync(
+            new CreateUserDto
+            {
+                UserName = "newbie2",
+                Password = "P@ssw0rd",
+                Email = "newbie2@test.com",
+            }
+        );
+
+        var user = await context.Users.SingleAsync(u => u.UserName == "newbie2");
+        Assert.False(user.EmailConfirmed);
+    }
+
+    [Fact]
+    public async Task ConfirmEmailAsync_UnknownToken_ReturnsFalse()
+    {
+        using var context = CreateContext();
+        var service = CreateService(context);
+
+        Assert.False(await service.ConfirmEmailAsync("does-not-exist"));
     }
 
     [Fact]

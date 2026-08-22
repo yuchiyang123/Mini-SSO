@@ -12,6 +12,7 @@ namespace Mini_SSO.Services
     {
         private const string RevokedPrefix = "mini-sso:revoked:";
         private const string RefreshPrefix = "mini-sso:refresh:";
+        private const string EmailConfirmPrefix = "mini-sso:emailconfirm:";
 
         public Task RevokeAccessTokenAsync(string jti, DateTime expiresAtUtc)
         {
@@ -46,5 +47,21 @@ namespace Mini_SSO.Services
 
         public Task RevokeRefreshTokenAsync(string refreshToken) =>
             cache.RemoveAsync(RefreshPrefix + refreshToken);
+
+        public Task StoreEmailConfirmTokenAsync(string token, Guid userId, TimeSpan ttl) =>
+            cache.SetStringAsync(
+                EmailConfirmPrefix + token,
+                userId.ToString(),
+                new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl }
+            );
+
+        public async Task<Guid?> GetUserIdForEmailConfirmTokenAsync(string token)
+        {
+            var value = await cache.GetStringAsync(EmailConfirmPrefix + token);
+            return Guid.TryParse(value, out var userId) ? userId : null;
+        }
+
+        public Task RevokeEmailConfirmTokenAsync(string token) =>
+            cache.RemoveAsync(EmailConfirmPrefix + token);
     }
 }

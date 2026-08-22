@@ -158,6 +158,32 @@ namespace Mini_SSO.Controllers
         }
 
         /// <summary>
+        /// 註冊驗證信裡的連結會導到這裡。刻意回傳純 HTML 而不是導回某個前端——
+        /// 這個 API 目前同時服務多個前端（見 Frontend:RedirectUrl 只支援單一網址
+        /// 的既有限制），沒有可靠的方式判斷是哪個前端寄出的註冊要求，所以就地顯示
+        /// 結果，使用者自己導回原本的網站繼續登入。
+        /// </summary>
+        [HttpGet("confirm-email")]
+        public async Task<ContentResult> ConfirmEmail([FromQuery] string token)
+        {
+            var ok = await service.ConfirmEmailAsync(token);
+            var (heading, message) = ok
+                ? ("信箱驗證成功", "你現在可以回到原本的網站登入了。")
+                : ("驗證連結無效或已過期", "請重新註冊，或聯絡網站管理員。");
+
+            // Plain, unstyled markup on purpose: the site-wide CSP (style-src 'self')
+            // would block an inline <style> block here, and this one-off landing
+            // page doesn't need a stylesheet route just to look nicer.
+            var html = $"""
+                <!doctype html>
+                <html lang="zh-Hant"><head><meta charset="utf-8"><title>{heading}</title>
+                <meta name="viewport" content="width=device-width, initial-scale=1"></head>
+                <body><h1>{heading}</h1><p>{message}</p></body></html>
+                """;
+            return Content(html, "text/html; charset=utf-8");
+        }
+
+        /// <summary>
         /// 取得目前登入者的基本資料（含已綁定的第三方登入 provider）。
         /// </summary>
         [HttpGet("me")]

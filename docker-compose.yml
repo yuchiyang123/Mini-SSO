@@ -58,6 +58,9 @@ services:
       Authentication__GitHub__ClientSecret: ${GITHUB_CLIENT_SECRET}
       Frontend__RedirectUrl: ${FRONTEND_REDIRECT_URL}
       Cors__AllowedOrigins: ${CORS_ALLOWED_ORIGINS}
+      Email__Resend__ApiKey: ${RESEND_API_KEY}
+      Email__Resend__From: ${RESEND_FROM}
+      Public__AuthBaseUrl: ${PUBLIC_AUTH_BASE_URL}
     # 不對外開 port：只讓同一個 compose 網路內的 nginx 進得來，
     # 外部一律要走 nginx，Program.cs 的 UseForwardedHeaders 也是基於這個前提設計的。
     expose:

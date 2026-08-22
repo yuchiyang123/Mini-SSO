@@ -15,7 +15,12 @@ namespace Mini_SSO.Services
 {
     public record TokenPair(string AccessToken, string RefreshToken);
 
-    public class AuthService(AuthContext context, IConfiguration configuration, TokenStore tokenStore)
+    public class AuthService(
+        AuthContext context,
+        IConfiguration configuration,
+        TokenStore tokenStore,
+        EmailService emailService
+    )
     {
         public readonly IConfiguration _configuration = configuration;
 
@@ -38,6 +43,18 @@ namespace Mini_SSO.Services
             if (!success)
             {
                 throw new DomainValidationException("使用者帳號或是密碼錯誤");
+            }
+
+            // Correct password but unverified email — doesn't count as a failed
+            // attempt above (it was recorded as success), just blocks the session.
+            if (!user!.EmailConfirmed)
+            {
+                throw new DomainValidationException(
+                    new Dictionary<string, string[]>
+                    {
+                        [nameof(Users.EmailConfirmed)] = ["Email not confirmed."],
+                    }
+                );
             }
 
             return true;
@@ -200,7 +217,12 @@ namespace Mini_SSO.Services
 
         public async Task CreateUserAsync(CreateUserDto userDto)
         {
-            var entity = new Users { UserName = userDto.UserName, Email = userDto.Email };
+            var entity = new Users
+            {
+                UserName = userDto.UserName,
+                Email = userDto.Email,
+                EmailConfirmed = false,
+            };
             var hasher = new PasswordHasher<Users>();
             entity.PasswordHash = hasher.HashPassword(entity, userDto.Password);
             context.Users.Add(entity);
@@ -218,6 +240,43 @@ namespace Mini_SSO.Services
                     }
                 );
             }
+
+            await SendEmailConfirmationAsync(entity.UserId, entity.Email);
+        }
+
+        private async Task SendEmailConfirmationAsync(Guid userId, string email)
+        {
+            var token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+            await tokenStore.StoreEmailConfirmTokenAsync(token, userId, TimeSpan.FromHours(24));
+
+            var baseUrl = (_configuration["Public:AuthBaseUrl"] ?? "").TrimEnd('/');
+            var confirmUrl = $"{baseUrl}/api/auth/confirm-email?token={token}";
+            await emailService.SendEmailConfirmationAsync(email, confirmUrl);
+        }
+
+        /// <summary>
+        /// 驗證 email 驗證信裡的 token；成功會把該使用者的 EmailConfirmed 設成 true
+        /// 並回傳 true，token 不存在/過期回傳 false。
+        /// </summary>
+        public async Task<bool> ConfirmEmailAsync(string token)
+        {
+            var userId = await tokenStore.GetUserIdForEmailConfirmTokenAsync(token);
+            if (userId is null)
+            {
+                return false;
+            }
+
+            await tokenStore.RevokeEmailConfirmTokenAsync(token);
+
+            var user = await context.Users.FindAsync(userId.Value);
+            if (user is null)
+            {
+                return false;
+            }
+
+            user.EmailConfirmed = true;
+            await context.SaveChangesAsync();
+            return true;
         }
 
         /// <summary>
