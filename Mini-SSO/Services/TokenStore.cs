@@ -3,16 +3,18 @@ using Microsoft.Extensions.Caching.Distributed;
 namespace Mini_SSO.Services
 {
     /// <summary>
-    /// 用 Redis（透過 IDistributedCache）存兩種東西：
-    /// 1. 已撤銷的 JWT jti 黑名單——靠 Redis 的 TTL 自動過期清理，不用像原本 SQL
-    ///    版本那樣另外寫一個背景清理服務。
-    /// 2. Refresh token -> UserId 的對應，同樣用 TTL 控制有效期。
+    /// 用 Redis（透過 IDistributedCache）存幾種有 TTL、用完即丟的暫存資料：
+    /// 1. 已撤銷的 JWT jti 黑名單。
+    /// 2. Refresh token -> UserId 的對應。
+    /// 3. Email 驗證碼 / 忘記密碼驗證碼，都是 UserId -> 6 碼數字，同一個使用者
+    ///    同時只會有一組有效碼（重新產生會覆蓋掉舊的）。
     /// </summary>
     public class TokenStore(IDistributedCache cache)
     {
         private const string RevokedPrefix = "mini-sso:revoked:";
         private const string RefreshPrefix = "mini-sso:refresh:";
         private const string EmailConfirmPrefix = "mini-sso:emailconfirm:";
+        private const string PasswordResetPrefix = "mini-sso:pwreset:";
 
         public Task RevokeAccessTokenAsync(string jti, DateTime expiresAtUtc)
         {
@@ -48,20 +50,30 @@ namespace Mini_SSO.Services
         public Task RevokeRefreshTokenAsync(string refreshToken) =>
             cache.RemoveAsync(RefreshPrefix + refreshToken);
 
-        public Task StoreEmailConfirmTokenAsync(string token, Guid userId, TimeSpan ttl) =>
+        public Task StoreEmailConfirmCodeAsync(Guid userId, string code, TimeSpan ttl) =>
             cache.SetStringAsync(
-                EmailConfirmPrefix + token,
-                userId.ToString(),
+                EmailConfirmPrefix + userId,
+                code,
                 new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl }
             );
 
-        public async Task<Guid?> GetUserIdForEmailConfirmTokenAsync(string token)
-        {
-            var value = await cache.GetStringAsync(EmailConfirmPrefix + token);
-            return Guid.TryParse(value, out var userId) ? userId : null;
-        }
+        public Task<string?> GetEmailConfirmCodeAsync(Guid userId) =>
+            cache.GetStringAsync(EmailConfirmPrefix + userId);
 
-        public Task RevokeEmailConfirmTokenAsync(string token) =>
-            cache.RemoveAsync(EmailConfirmPrefix + token);
+        public Task RevokeEmailConfirmCodeAsync(Guid userId) =>
+            cache.RemoveAsync(EmailConfirmPrefix + userId);
+
+        public Task StorePasswordResetCodeAsync(Guid userId, string code, TimeSpan ttl) =>
+            cache.SetStringAsync(
+                PasswordResetPrefix + userId,
+                code,
+                new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl }
+            );
+
+        public Task<string?> GetPasswordResetCodeAsync(Guid userId) =>
+            cache.GetStringAsync(PasswordResetPrefix + userId);
+
+        public Task RevokePasswordResetCodeAsync(Guid userId) =>
+            cache.RemoveAsync(PasswordResetPrefix + userId);
     }
 }

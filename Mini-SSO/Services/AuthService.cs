@@ -254,36 +254,101 @@ namespace Mini_SSO.Services
             await SendEmailConfirmationAsync(entity.UserId, entity.Email);
         }
 
+        private static readonly TimeSpan CodeTtl = TimeSpan.FromMinutes(30);
+
+        // 6-digit numeric — short enough to type by hand instead of clicking a link.
+        // A link only makes sense for a single frontend (it has to redirect
+        // somewhere); this API serves several, and Frontend:RedirectUrl only
+        // supports one hardcoded destination (see the OAuth callback's existing
+        // limitation) — a code sidesteps that entirely since confirmation happens
+        // on whichever frontend the user is already on, not wherever the link says.
+        private static string GenerateCode() => Random.Shared.Next(100_000, 1_000_000).ToString();
+
         private async Task SendEmailConfirmationAsync(Guid userId, string email)
         {
-            var token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
-            await tokenStore.StoreEmailConfirmTokenAsync(token, userId, TimeSpan.FromHours(24));
-
-            var baseUrl = (_configuration["Public:AuthBaseUrl"] ?? "").TrimEnd('/');
-            var confirmUrl = $"{baseUrl}/api/auth/confirm-email?token={token}";
-            await emailService.SendEmailConfirmationAsync(email, confirmUrl);
+            var code = GenerateCode();
+            await tokenStore.StoreEmailConfirmCodeAsync(userId, code, CodeTtl);
+            await emailService.SendEmailConfirmationAsync(email, code);
         }
 
         /// <summary>
-        /// 驗證 email 驗證信裡的 token；成功會把該使用者的 EmailConfirmed 設成 true
-        /// 並回傳 true，token 不存在/過期回傳 false。
+        /// 重新寄一次驗證碼（信件被略過、驗證碼過期等情況）。帳號不存在或已經驗證過
+        /// 都直接回傳，不透露帳號存在與否，也不寄信。
         /// </summary>
-        public async Task<bool> ConfirmEmailAsync(string token)
+        public async Task ResendEmailConfirmationAsync(string userName)
         {
-            var userId = await tokenStore.GetUserIdForEmailConfirmTokenAsync(token);
-            if (userId is null)
+            var user = await context.Users.FirstOrDefaultAsync(u => u.UserName == userName);
+            if (user is null || user.EmailConfirmed)
             {
-                return false;
+                return;
             }
 
-            await tokenStore.RevokeEmailConfirmTokenAsync(token);
+            await SendEmailConfirmationAsync(user.UserId, user.Email);
+        }
 
-            var user = await context.Users.FindAsync(userId.Value);
+        /// <summary>
+        /// 驗證信箱驗證碼；成功會把該使用者的 EmailConfirmed 設成 true 並回傳 true，
+        /// 帳號不存在/驗證碼不存在或過期/兩者不相符都回傳 false。
+        /// </summary>
+        public async Task<bool> ConfirmEmailAsync(string userName, string code)
+        {
+            var user = await context.Users.FirstOrDefaultAsync(u => u.UserName == userName);
             if (user is null)
             {
                 return false;
             }
 
+            var stored = await tokenStore.GetEmailConfirmCodeAsync(user.UserId);
+            if (stored is null || stored != code)
+            {
+                return false;
+            }
+
+            await tokenStore.RevokeEmailConfirmCodeAsync(user.UserId);
+            user.EmailConfirmed = true;
+            await context.SaveChangesAsync();
+            return true;
+        }
+
+        /// <summary>
+        /// 寄一組忘記密碼驗證碼。帳號不存在、或是純 SSO 帳號（沒有密碼可重設）都直接
+        /// 回傳，不透露帳號存在與否，也不寄信。
+        /// </summary>
+        public async Task ForgotPasswordAsync(string userName)
+        {
+            var user = await context.Users.FirstOrDefaultAsync(u => u.UserName == userName);
+            if (user is null || user.PasswordHash is null)
+            {
+                return;
+            }
+
+            var code = GenerateCode();
+            await tokenStore.StorePasswordResetCodeAsync(user.UserId, code, CodeTtl);
+            await emailService.SendPasswordResetAsync(user.Email, code);
+        }
+
+        /// <summary>
+        /// 用忘記密碼驗證碼設定新密碼。成功回傳 true；帳號不存在/驗證碼不存在或過期/
+        /// 兩者不相符都回傳 false，不區分原因（避免帳號列舉）。成功後順便把該帳號視為
+        /// 已驗證信箱——驗證碼是寄到註冊信箱的，收得到就等於信箱本來就是對的。
+        /// </summary>
+        public async Task<bool> ResetPasswordAsync(string userName, string code, string newPassword)
+        {
+            var user = await context.Users.FirstOrDefaultAsync(u => u.UserName == userName);
+            if (user is null)
+            {
+                return false;
+            }
+
+            var stored = await tokenStore.GetPasswordResetCodeAsync(user.UserId);
+            if (stored is null || stored != code)
+            {
+                return false;
+            }
+
+            await tokenStore.RevokePasswordResetCodeAsync(user.UserId);
+            var hasher = new PasswordHasher<Users>();
+            user.PasswordHash = hasher.HashPassword(user, newPassword);
             user.EmailConfirmed = true;
             await context.SaveChangesAsync();
             return true;

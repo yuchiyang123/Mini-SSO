@@ -359,12 +359,76 @@ public class AuthServiceTests
     }
 
     [Fact]
-    public async Task ConfirmEmailAsync_UnknownToken_ReturnsFalse()
+    public async Task ConfirmEmailAsync_UnknownUser_ReturnsFalse()
     {
         using var context = CreateContext();
         var service = CreateService(context);
 
-        Assert.False(await service.ConfirmEmailAsync("does-not-exist"));
+        Assert.False(await service.ConfirmEmailAsync("does-not-exist", "123456"));
+    }
+
+    [Fact]
+    public async Task ConfirmEmailAsync_WrongCode_ReturnsFalse()
+    {
+        using var context = CreateContext();
+        await SeedPasswordUserAsync(context, userName: "pending", emailConfirmed: false);
+        var service = CreateService(context);
+        // CreateUserAsync would have sent the real code by email; seeding directly
+        // via SeedPasswordUserAsync bypasses that, so no code was ever stored —
+        // any code should be rejected as "wrong/expired", not throw.
+        Assert.False(await service.ConfirmEmailAsync("pending", "000000"));
+    }
+
+    [Fact]
+    public async Task ResendEmailConfirmationAsync_AlreadyConfirmed_DoesNotThrow()
+    {
+        using var context = CreateContext();
+        await SeedPasswordUserAsync(context, userName: "already-confirmed", emailConfirmed: true);
+        var service = CreateService(context);
+
+        // Should just no-op — a confirmed account has nothing to resend, and this
+        // must not leak whether the account exists via a different response shape.
+        await service.ResendEmailConfirmationAsync("already-confirmed");
+    }
+
+    [Fact]
+    public async Task ForgotPasswordAsync_UnknownUser_DoesNotThrow()
+    {
+        using var context = CreateContext();
+        var service = CreateService(context);
+
+        await service.ForgotPasswordAsync("does-not-exist");
+    }
+
+    [Fact]
+    public async Task ForgotPasswordAsync_SsoOnlyAccountNoPassword_DoesNotThrow()
+    {
+        using var context = CreateContext();
+        context.Users.Add(new Users { UserName = "sso-only", Email = "sso@test.com", PasswordHash = null });
+        await context.SaveChangesAsync();
+        var service = CreateService(context);
+
+        // No password to reset — must not send a reset code for it either.
+        await service.ForgotPasswordAsync("sso-only");
+    }
+
+    [Fact]
+    public async Task ResetPasswordAsync_WrongCode_ReturnsFalse()
+    {
+        using var context = CreateContext();
+        await SeedPasswordUserAsync(context, userName: "resetme");
+        var service = CreateService(context);
+
+        Assert.False(await service.ResetPasswordAsync("resetme", "000000", "NewP@ss123"));
+    }
+
+    [Fact]
+    public async Task ResetPasswordAsync_UnknownUser_ReturnsFalse()
+    {
+        using var context = CreateContext();
+        var service = CreateService(context);
+
+        Assert.False(await service.ResetPasswordAsync("does-not-exist", "000000", "NewP@ss123"));
     }
 
     [Fact]
