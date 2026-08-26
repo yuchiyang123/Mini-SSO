@@ -180,6 +180,8 @@ Docker Compose 部署下，對外只有 `nginx` 這一個入口（取代原本�
 
 前端如何呼叫這些 API，請看 [docs/FRONTEND_INTEGRATION.md](docs/FRONTEND_INTEGRATION.md)。
 
+其他專案要串接 Mini-SSO，也可以直接裝 [Mini-SSO.Mcp](Mini-SSO.Mcp/README.md) 這個 MCP server，讓 AI 助理直接查得到 API 用法、CSRF 流程、常見錯誤排查表，不用手動貼文件。
+
 ## 環境設定
 
 所有可設定項目都定義在 `Mini-SSO/appsettings.json`（本機開發用預設值/佔位空字串），部署時用環境變數覆蓋（ASP.NET Core 慣例：`Section:Key` → 環境變數 `Section__Key`）：
