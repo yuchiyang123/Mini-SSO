@@ -122,13 +122,14 @@ namespace Mini_SSO.Services
             tokenStore.IsAccessTokenRevokedAsync(jti);
 
         /// <summary>
-        /// 產生一個新的 refresh token（存在 Redis，值 -> UserId），存活時間由
-        /// Jwt:RefreshExpireDays 決定。
+        /// 產生一個新的 refresh token（存在 Redis，值 -> UserId），存活天數由呼叫端
+        /// 決定（AuthController 依 User-Agent 判斷桌機/手機，分別對應
+        /// Jwt:RefreshExpireDays / Jwt:RefreshExpireDaysMobile）——這裡不再自己讀
+        /// 設定值，避免跟 cookie 本身的到期時間各自讀出不同的數字而兜不起來。
         /// </summary>
-        public async Task<string> GenerateRefreshTokenAsync(Guid userId)
+        public async Task<string> GenerateRefreshTokenAsync(Guid userId, int refreshDays)
         {
             var refreshToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
-            var refreshDays = _configuration.GetValue("Jwt:RefreshExpireDays", 30);
             await tokenStore.StoreRefreshTokenAsync(
                 refreshToken,
                 userId,
@@ -142,7 +143,7 @@ namespace Mini_SSO.Services
         /// refresh token 用完即撤銷，防止同一個 refresh token 被重複使用）。
         /// 回傳 null 代表 refresh token 不存在/已過期/已用過。
         /// </summary>
-        public async Task<TokenPair?> RefreshAsync(string refreshToken)
+        public async Task<TokenPair?> RefreshAsync(string refreshToken, int refreshDays)
         {
             var userId = await tokenStore.GetUserIdForRefreshTokenAsync(refreshToken);
             if (userId is null)
@@ -153,7 +154,7 @@ namespace Mini_SSO.Services
             await tokenStore.RevokeRefreshTokenAsync(refreshToken);
 
             var newAccessToken = GenerateeToken(userId.Value.ToString());
-            var newRefreshToken = await GenerateRefreshTokenAsync(userId.Value);
+            var newRefreshToken = await GenerateRefreshTokenAsync(userId.Value, refreshDays);
 
             return new TokenPair(newAccessToken, newRefreshToken);
         }

@@ -578,16 +578,16 @@ public class AuthServiceTests
         var user = await SeedPasswordUserAsync(context);
         var service = CreateService(context);
 
-        var refreshToken = await service.GenerateRefreshTokenAsync(user.UserId);
+        var refreshToken = await service.GenerateRefreshTokenAsync(user.UserId, 30);
 
-        var tokens = await service.RefreshAsync(refreshToken);
+        var tokens = await service.RefreshAsync(refreshToken, 30);
 
         Assert.NotNull(tokens);
         Assert.NotEmpty(tokens.AccessToken);
         Assert.NotEqual(refreshToken, tokens.RefreshToken);
 
         // Old refresh token was rotated away; using it again should fail.
-        var reuseAttempt = await service.RefreshAsync(refreshToken);
+        var reuseAttempt = await service.RefreshAsync(refreshToken, 30);
         Assert.Null(reuseAttempt);
     }
 
@@ -597,7 +597,7 @@ public class AuthServiceTests
         using var context = CreateContext();
         var service = CreateService(context);
 
-        var result = await service.RefreshAsync("this-token-was-never-issued");
+        var result = await service.RefreshAsync("this-token-was-never-issued", 30);
 
         Assert.Null(result);
     }
@@ -609,10 +609,10 @@ public class AuthServiceTests
         var user = await SeedPasswordUserAsync(context);
         var service = CreateService(context);
 
-        var refreshToken = await service.GenerateRefreshTokenAsync(user.UserId);
+        var refreshToken = await service.GenerateRefreshTokenAsync(user.UserId, 30);
         await service.RevokeRefreshTokenAsync(refreshToken);
 
-        var result = await service.RefreshAsync(refreshToken);
+        var result = await service.RefreshAsync(refreshToken, 30);
 
         Assert.Null(result);
     }

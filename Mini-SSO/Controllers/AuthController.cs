@@ -69,10 +69,11 @@ namespace Mini_SSO.Controllers
             if (await service.LoginAsync(dto.UserName, dto.Password, GetClientIp()))
             {
                 Guid userId = await service.GetIdByUserName(dto.UserName);
+                var refreshDays = GetRefreshDays();
                 string token = service.GenerateeToken(userId.ToString());
-                string refreshToken = await service.GenerateRefreshTokenAsync(userId);
+                string refreshToken = await service.GenerateRefreshTokenAsync(userId, refreshDays);
                 AppendAuthCookie(token);
-                AppendRefreshCookie(refreshToken);
+                AppendRefreshCookie(refreshToken, refreshDays);
 
                 return Ok();
             }
@@ -93,7 +94,8 @@ namespace Mini_SSO.Controllers
                 return Unauthorized();
             }
 
-            var tokens = await service.RefreshAsync(refreshToken);
+            var refreshDays = GetRefreshDays();
+            var tokens = await service.RefreshAsync(refreshToken, refreshDays);
             if (tokens is null)
             {
                 Response.Cookies.Delete(
@@ -104,7 +106,7 @@ namespace Mini_SSO.Controllers
             }
 
             AppendAuthCookie(tokens.AccessToken);
-            AppendRefreshCookie(tokens.RefreshToken);
+            AppendRefreshCookie(tokens.RefreshToken, refreshDays);
             return Ok();
         }
 
@@ -345,10 +347,11 @@ namespace Mini_SSO.Controllers
             }
 
             var userId = await service.ExternalLoginAsync(providerEnum, providerKey, email, name);
+            var refreshDays = GetRefreshDays();
             var token = service.GenerateeToken(userId.ToString());
-            var refreshToken = await service.GenerateRefreshTokenAsync(userId);
+            var refreshToken = await service.GenerateRefreshTokenAsync(userId, refreshDays);
             AppendAuthCookie(token);
-            AppendRefreshCookie(refreshToken);
+            AppendRefreshCookie(refreshToken, refreshDays);
 
             var frontendUrl = configuration["Frontend:RedirectUrl"];
             return string.IsNullOrWhiteSpace(frontendUrl) ? Ok() : Redirect(frontendUrl);
@@ -369,10 +372,21 @@ namespace Mini_SSO.Controllers
             );
         }
 
-        private void AppendRefreshCookie(string refreshToken)
-        {
-            var refreshDays = configuration.GetValue("Jwt:RefreshExpireDays", 30);
+        // Mobile sessions get a longer runway before a full re-login is
+        // needed — typing a password back in on a phone keyboard is enough
+        // more annoying than on desktop that it's worth the two separate
+        // config knobs rather than one value for both. Computed once per
+        // request and threaded through explicitly (rather than each of
+        // AppendRefreshCookie/GenerateRefreshTokenAsync re-deriving it) so
+        // the cookie's expiry and the Redis TTL backing it can never drift
+        // apart from each other.
+        private int GetRefreshDays() =>
+            IsMobileRequest()
+                ? configuration.GetValue("Jwt:RefreshExpireDaysMobile", 90)
+                : configuration.GetValue("Jwt:RefreshExpireDays", 30);
 
+        private void AppendRefreshCookie(string refreshToken, int refreshDays)
+        {
             Response.Cookies.Append(
                 RefreshCookieName,
                 refreshToken,
@@ -400,5 +414,20 @@ namespace Mini_SSO.Controllers
 
         private string GetClientIp() =>
             HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+
+        // Deliberately a plain substring sniff rather than a UA-parsing
+        // library — the only thing this decides is which of two config
+        // values to use for a cookie's lifetime, so a false positive/negative
+        // on some obscure device just means that one login gets the other
+        // tier's expiry, not a security or correctness issue worth a real
+        // dependency over.
+        private bool IsMobileRequest()
+        {
+            var ua = Request.Headers.UserAgent.ToString();
+            return ua.Contains("Mobi", StringComparison.OrdinalIgnoreCase)
+                || ua.Contains("Android", StringComparison.OrdinalIgnoreCase)
+                || ua.Contains("iPhone", StringComparison.OrdinalIgnoreCase)
+                || ua.Contains("iPad", StringComparison.OrdinalIgnoreCase);
+        }
     }
 }
