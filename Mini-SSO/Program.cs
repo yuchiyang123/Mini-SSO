@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Mini_SSO.Common;
 using Mini_SSO.Controllers;
 using Mini_SSO.Middleware;
 using Mini_SSO.Model.Entities;
@@ -24,12 +25,7 @@ using StackExchange.Redis;
 
 const string ExternalCookieScheme = "ExternalCookie";
 
-Log.Logger = new LoggerConfiguration()
-    .MinimumLevel.Information()
-    .MinimumLevel.Override("Microsoft.AspNetCore", Serilog.Events.LogEventLevel.Warning)
-    .Enrich.FromLogContext()
-    .WriteTo.Console()
-    .CreateLogger();
+Log.Logger = LoggingSetup.Configure(new LoggerConfiguration()).WriteTo.Console().CreateLogger();
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Host.UseSerilog();
