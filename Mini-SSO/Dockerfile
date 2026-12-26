@@ -1,7 +1,7 @@
 # 請參閱 https://aka.ms/customizecontainer 了解如何自訂您的偵錯容器，以及 Visual Studio 如何使用此 Dockerfile 來組建您的映像，以加快偵錯速度。
 
 # 此階段用於以快速模式從 VS 執行時 (偵錯設定的預設值)
-FROM mcr.microsoft.com/dotnet/aspnet:9.0 AS base
+FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS base
 # curl 用於 docker-compose healthcheck 呼叫 /healthz
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl \
