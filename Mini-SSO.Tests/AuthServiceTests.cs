@@ -1,10 +1,7 @@
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Caching.Distributed;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
 using Mini_SSO.Common.Enums;
 using Mini_SSO.Common.Exceptions;
 using Mini_SSO.Model.Dtos;
@@ -13,7 +10,7 @@ using Mini_SSO.Services;
 
 namespace Mini_SSO.Tests;
 
-public class AuthServiceTests
+public partial class AuthServiceTests
 {
     private static AuthContext CreateContext()
     {
@@ -37,25 +34,37 @@ public class AuthServiceTests
             )
             .Build();
 
-    // In-memory stand-in for Redis so these stay unit tests (no real Redis needed).
-    private static TokenStore CreateTokenStore() =>
-        new(new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions())));
+    // 一組測試共用的「Redis 替身 + 時鐘」。大部分測試用 CreateService(context) 就好；
+    // 需要在兩次呼叫之間撥時鐘、或直接看儲存層內容的，自己 new 一個 TestEnv 傳進去。
+    private sealed class TestEnv
+    {
+        public TestClock Clock { get; } = new();
+        public InMemoryKeyValueStore Store { get; }
+        public TokenStore Tokens { get; }
 
-    // Email:Resend:ApiKey is left unset in CreateConfig(), so SendEmailConfirmationAsync
-    // logs a warning and returns early — no real HTTP call, safe for unit tests.
+        public TestEnv()
+        {
+            Store = new InMemoryKeyValueStore(Clock);
+            Tokens = new TokenStore(Store, Clock);
+        }
+    }
+
+    // Email:Resend:ApiKey is left unset in CreateConfig(), so EmailService logs a
+    // warning and returns early — nothing is queued or sent, safe for unit tests.
     private static EmailService CreateEmailService() =>
-        new(new HttpClient(), CreateConfig(), NullLogger<EmailService>.Instance);
+        new(new EmailQueue(), CreateConfig(), NullLogger<EmailService>.Instance);
 
-    private static AuthService CreateService(AuthContext context) =>
-        new(context, CreateConfig(), CreateTokenStore(), CreateEmailService());
+    private static AuthService CreateService(AuthContext context) => CreateService(context, new TestEnv());
 
-    // Overload for tests that need to reach into Redis (via the same TokenStore
-    // instance) between two AuthService calls — e.g. store a reset token directly,
-    // then exercise ActivatePasswordResetTokenAsync/ResetPasswordAsync against it,
-    // without needing ForgotPasswordAsync to hand the token back (it deliberately
-    // doesn't — the token only ever leaves the server inside the emailed link).
-    private static AuthService CreateService(AuthContext context, TokenStore tokenStore) =>
-        new(context, CreateConfig(), tokenStore, CreateEmailService());
+    private static AuthService CreateService(AuthContext context, TestEnv env) =>
+        new(
+            context,
+            CreateConfig(),
+            env.Tokens,
+            CreateEmailService(),
+            JwtSigningKeys.FromConfiguration(CreateConfig(), allowInsecureKey: false),
+            NullLogger<AuthService>.Instance
+        );
 
     private static async Task<Users> SeedPasswordUserAsync(
         AuthContext context,
@@ -124,12 +133,14 @@ public class AuthServiceTests
         await SeedPasswordUserAsync(context, emailConfirmed: false);
         var service = CreateService(context);
 
-        await Assert.ThrowsAsync<DomainValidationException>(
-            () => service.LoginAsync("admin", "admin123", "9.9.9.9")
-        );
-
-        var attempt = await context.LoginAttempts.SingleAsync(a => a.IpAddress == "9.9.9.9");
-        Assert.Equal(0, attempt.FailedCount);
+        // 密碼是對的，只是信箱還沒驗證——重複幾次都不該累積成鎖定（鎖定的話
+        // 這裡會變成 TooManyRequestsException）。
+        for (var i = 0; i < 8; i++)
+        {
+            await Assert.ThrowsAsync<DomainValidationException>(
+                () => service.LoginAsync("admin", "admin123", "9.9.9.9")
+            );
+        }
     }
 
     [Fact]
@@ -185,10 +196,31 @@ public class AuthServiceTests
     }
 
     [Fact]
-    public async Task LoginAsync_DifferentIps_DoNotShareLockout()
+    public async Task LoginAsync_AccountLockout_AppliesAcrossIps()
     {
         using var context = CreateContext();
         await SeedPasswordUserAsync(context);
+        var service = CreateService(context);
+
+        // 每次換一個 IP 猜同一個帳號——只看 IP 的鎖定永遠擋不到這種猜法。
+        for (var i = 0; i < 5; i++)
+        {
+            await Assert.ThrowsAsync<DomainValidationException>(
+                () => service.LoginAsync("admin", "wrong-password", $"10.0.0.{i}")
+            );
+        }
+
+        await Assert.ThrowsAsync<TooManyRequestsException>(
+            () => service.LoginAsync("admin", "admin123", "10.0.0.99")
+        );
+    }
+
+    [Fact]
+    public async Task LoginAsync_AccountLockout_DoesNotAffectOtherAccounts()
+    {
+        using var context = CreateContext();
+        await SeedPasswordUserAsync(context);
+        await SeedPasswordUserAsync(context, userName: "other", email: "other@test.com");
         var service = CreateService(context);
 
         for (var i = 0; i < 5; i++)
@@ -198,31 +230,105 @@ public class AuthServiceTests
             );
         }
 
-        // A different IP should be unaffected by 1.1.1.1's lockout.
-        var result = await service.LoginAsync("admin", "admin123", "2.2.2.2");
-        Assert.True(result);
+        // 同一個 IP（還沒到 IP 層的門檻）登入別的帳號不受影響。
+        Assert.True(await service.LoginAsync("other", "admin123", "1.1.1.1"));
     }
 
     [Fact]
-    public async Task LoginAsync_SuccessResetsFailedCount()
+    public async Task LoginAsync_SuccessOnAnotherAccount_DoesNotResetVictimsFailureCount()
+    {
+        using var context = CreateContext();
+        await SeedPasswordUserAsync(context);
+        await SeedPasswordUserAsync(context, userName: "attacker", email: "attacker@test.com");
+        var service = CreateService(context);
+        const string ip = "6.6.6.6";
+
+        // 以前的繞過手法：每猜幾次受害者的密碼，就登入一次自己的帳號把計數歸零。
+        for (var i = 0; i < 4; i++)
+        {
+            await Assert.ThrowsAsync<DomainValidationException>(
+                () => service.LoginAsync("admin", "wrong-password", ip)
+            );
+        }
+        Assert.True(await service.LoginAsync("attacker", "admin123", ip));
+
+        // 第 5 次失敗照樣觸發鎖定，之後就算密碼對了也進不去。
+        await Assert.ThrowsAsync<DomainValidationException>(
+            () => service.LoginAsync("admin", "wrong-password", ip)
+        );
+        await Assert.ThrowsAsync<TooManyRequestsException>(
+            () => service.LoginAsync("admin", "admin123", ip)
+        );
+    }
+
+    [Fact]
+    public async Task LoginAsync_OwnSuccessResetsOwnFailureCount()
     {
         using var context = CreateContext();
         await SeedPasswordUserAsync(context);
         var service = CreateService(context);
         const string ip = "3.3.3.3";
 
-        for (var i = 0; i < 3; i++)
+        // 本人打錯幾次後登入成功，之前的失敗不該繼續累積到下一次。
+        for (var round = 0; round < 3; round++)
+        {
+            for (var i = 0; i < 4; i++)
+            {
+                await Assert.ThrowsAsync<DomainValidationException>(
+                    () => service.LoginAsync("admin", "wrong-password", ip)
+                );
+            }
+
+            Assert.True(await service.LoginAsync("admin", "admin123", ip));
+        }
+    }
+
+    [Fact]
+    public async Task LoginAsync_IpLockout_BlocksPasswordSprayingAcrossAccounts()
+    {
+        using var context = CreateContext();
+        await SeedPasswordUserAsync(context);
+        var service = CreateService(context);
+        const string ip = "7.7.7.7";
+
+        // 同一個 IP 拿密碼去試一堆不同的帳號：每個帳號都只錯一次，帳號層的鎖定
+        // 不會觸發，要靠 IP 層擋。
+        for (var i = 0; i < 20; i++)
         {
             await Assert.ThrowsAsync<DomainValidationException>(
-                () => service.LoginAsync("admin", "wrong-password", ip)
+                () => service.LoginAsync($"guess-{i}", "Spring2026!", ip)
             );
         }
 
-        await service.LoginAsync("admin", "admin123", ip);
+        await Assert.ThrowsAsync<TooManyRequestsException>(
+            () => service.LoginAsync("admin", "admin123", ip)
+        );
 
-        var attempt = await context.LoginAttempts.SingleAsync(a => a.IpAddress == ip);
-        Assert.Equal(0, attempt.FailedCount);
-        Assert.Null(attempt.LockedUntil);
+        // 其他 IP 不受影響。
+        Assert.True(await service.LoginAsync("admin", "admin123", "8.8.8.8"));
+    }
+
+    [Fact]
+    public async Task LoginAsync_LockoutExpiresAfterLockDuration()
+    {
+        using var context = CreateContext();
+        await SeedPasswordUserAsync(context);
+        var env = new TestEnv();
+        var service = CreateService(context, env);
+
+        for (var i = 0; i < 5; i++)
+        {
+            await Assert.ThrowsAsync<DomainValidationException>(
+                () => service.LoginAsync("admin", "wrong-password", "4.4.4.4")
+            );
+        }
+        await Assert.ThrowsAsync<TooManyRequestsException>(
+            () => service.LoginAsync("admin", "admin123", "4.4.4.4")
+        );
+
+        env.Clock.Advance(TimeSpan.FromMinutes(11));
+
+        Assert.True(await service.LoginAsync("admin", "admin123", "4.4.4.4"));
     }
 
     [Fact]
@@ -337,14 +443,14 @@ public class AuthServiceTests
             new CreateUserDto
             {
                 UserName = "newbie",
-                Password = "P@ssw0rd",
+                Password = "Tr1cky-Horse",
                 Email = "newbie@test.com",
             }
         );
 
         var user = await context.Users.SingleAsync(u => u.UserName == "newbie");
         Assert.NotNull(user.PasswordHash);
-        Assert.NotEqual("P@ssw0rd", user.PasswordHash);
+        Assert.NotEqual("Tr1cky-Horse", user.PasswordHash);
     }
 
     [Fact]
@@ -357,7 +463,7 @@ public class AuthServiceTests
             new CreateUserDto
             {
                 UserName = "newbie2",
-                Password = "P@ssw0rd",
+                Password = "Tr1cky-Horse",
                 Email = "newbie2@test.com",
             }
         );
@@ -434,9 +540,9 @@ public class AuthServiceTests
     {
         using var context = CreateContext();
         var user = await SeedPasswordUserAsync(context, userName: "activateme");
-        var tokenStore = CreateTokenStore();
-        await tokenStore.StorePasswordResetTokenAsync("tok-123", user.UserId, TimeSpan.FromHours(24));
-        var service = CreateService(context, tokenStore);
+        var env = new TestEnv();
+        await env.Tokens.StorePasswordResetTokenAsync("tok-123", user.UserId, TimeSpan.FromHours(24));
+        var service = CreateService(context, env);
 
         Assert.True(await service.ActivatePasswordResetTokenAsync("tok-123"));
     }
@@ -455,9 +561,9 @@ public class AuthServiceTests
     {
         using var context = CreateContext();
         var user = await SeedPasswordUserAsync(context, userName: "resetme", emailConfirmed: false);
-        var tokenStore = CreateTokenStore();
-        await tokenStore.StorePasswordResetTokenAsync("tok-456", user.UserId, TimeSpan.FromHours(24));
-        var service = CreateService(context, tokenStore);
+        var env = new TestEnv();
+        await env.Tokens.StorePasswordResetTokenAsync("tok-456", user.UserId, TimeSpan.FromHours(24));
+        var service = CreateService(context, env);
 
         Assert.True(await service.ResetPasswordAsync("tok-456", "NewP@ss123"));
 
@@ -479,9 +585,9 @@ public class AuthServiceTests
     {
         using var context = CreateContext();
         var user = await SeedPasswordUserAsync(context, userName: "weakpw");
-        var tokenStore = CreateTokenStore();
-        await tokenStore.StorePasswordResetTokenAsync("tok-789", user.UserId, TimeSpan.FromHours(24));
-        var service = CreateService(context, tokenStore);
+        var env = new TestEnv();
+        await env.Tokens.StorePasswordResetTokenAsync("tok-789", user.UserId, TimeSpan.FromHours(24));
+        var service = CreateService(context, env);
 
         // No letter, so it fails policy even though it's "long enough" numerically.
         await Assert.ThrowsAsync<DomainValidationException>(
@@ -490,8 +596,8 @@ public class AuthServiceTests
     }
 
     [Theory]
-    [InlineData("short1")] // < 6 chars would fail length, this is exactly the boundary and valid
-    [InlineData("abcdef")]
+    [InlineData("eightch1")] // exactly 8 chars — the boundary, and valid
+    [InlineData("abcdefghij")]
     public async Task CreateUserAsync_ValidPassword_Succeeds(string password)
     {
         using var context = CreateContext();
@@ -505,8 +611,10 @@ public class AuthServiceTests
     }
 
     [Theory]
-    [InlineData("abc12")] // 5 chars, too short
-    [InlineData("123456")] // no letter
+    [InlineData("abc1234")] // 7 chars, too short
+    [InlineData("12345678")] // no letter
+    [InlineData("P@ssw0rd")] // long enough and mixed, but on every breached-password list
+    [InlineData("weakpwuser")] // same as the username
     [InlineData("")]
     public async Task CreateUserAsync_WeakPassword_ThrowsDomainValidationException(string password)
     {
@@ -526,9 +634,9 @@ public class AuthServiceTests
     {
         using var context = CreateContext();
         var user = await SeedPasswordUserAsync(context, userName: "bruteforce", emailConfirmed: false);
-        var tokenStore = CreateTokenStore();
-        await tokenStore.StoreEmailConfirmCodeAsync(user.UserId, "555555", TimeSpan.FromMinutes(30));
-        var service = CreateService(context, tokenStore);
+        var env = new TestEnv();
+        await env.Tokens.StoreEmailConfirmCodeAsync(user.UserId, "555555", TimeSpan.FromMinutes(30));
+        var service = CreateService(context, env);
 
         // 5 wrong guesses should exhaust the attempt budget...
         for (var i = 0; i < 5; i++)
@@ -578,16 +686,16 @@ public class AuthServiceTests
         var user = await SeedPasswordUserAsync(context);
         var service = CreateService(context);
 
-        var refreshToken = await service.GenerateRefreshTokenAsync(user.UserId, 30);
+        var session = await service.IssueSessionAsync(user.UserId, 30);
 
-        var tokens = await service.RefreshAsync(refreshToken, 30);
+        var tokens = await service.RefreshAsync(session.RefreshToken, 30);
 
         Assert.NotNull(tokens);
         Assert.NotEmpty(tokens.AccessToken);
-        Assert.NotEqual(refreshToken, tokens.RefreshToken);
+        Assert.NotEqual(session.RefreshToken, tokens.RefreshToken);
 
         // Old refresh token was rotated away; using it again should fail.
-        var reuseAttempt = await service.RefreshAsync(refreshToken, 30);
+        var reuseAttempt = await service.RefreshAsync(session.RefreshToken, 30);
         Assert.Null(reuseAttempt);
     }
 
@@ -609,10 +717,10 @@ public class AuthServiceTests
         var user = await SeedPasswordUserAsync(context);
         var service = CreateService(context);
 
-        var refreshToken = await service.GenerateRefreshTokenAsync(user.UserId, 30);
-        await service.RevokeRefreshTokenAsync(refreshToken);
+        var session = await service.IssueSessionAsync(user.UserId, 30);
+        await service.RevokeRefreshTokenAsync(session.RefreshToken);
 
-        var result = await service.RefreshAsync(refreshToken, 30);
+        var result = await service.RefreshAsync(session.RefreshToken, 30);
 
         Assert.Null(result);
     }

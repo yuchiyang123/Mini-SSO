@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Security.Cryptography;
@@ -17,12 +18,19 @@ namespace Mini_SSO.Controllers
     public class AuthController(
         AuthService service,
         IConfiguration configuration,
-        ExternalProviderAvailability providerAvailability
+        ExternalProviderAvailability providerAvailability,
+        IWebHostEnvironment environment
     ) : ControllerBase
     {
+        public const string AccessCookieName = "token";
+
         private const string ExternalCookieScheme = "ExternalCookie";
-        private const string RefreshCookieName = "refresh_token";
+        private const string RefreshCookieName = "sso_refresh";
         private const string RefreshCookiePath = "/api/auth";
+
+        // 舊版的 refresh cookie：名稱不同，而且帶了 Cookie:Domain（整個父網域都收得到）。
+        // 現在已經不會再發這顆，只剩下「看到就清掉」的收尾邏輯。
+        private const string LegacyRefreshCookieName = "refresh_token";
 
         private static readonly Dictionary<string, ProviderEnums> ExternalProviders = new(
             StringComparer.OrdinalIgnoreCase
@@ -54,7 +62,7 @@ namespace Mini_SSO.Controllers
                 new CookieOptions
                 {
                     HttpOnly = false,
-                    Secure = Request.IsHttps,
+                    Secure = UseSecureCookies(),
                     SameSite = SameSiteMode.Lax,
                 }
             );
@@ -69,11 +77,7 @@ namespace Mini_SSO.Controllers
             if (await service.LoginAsync(dto.UserName, dto.Password, GetClientIp()))
             {
                 Guid userId = await service.GetIdByUserName(dto.UserName);
-                var refreshDays = GetRefreshDays();
-                string token = service.GenerateeToken(userId.ToString());
-                string refreshToken = await service.GenerateRefreshTokenAsync(userId, refreshDays);
-                AppendAuthCookie(token);
-                AppendRefreshCookie(refreshToken, refreshDays);
+                AppendSessionCookies(await service.IssueSessionAsync(userId, GetRefreshDays()));
 
                 return Ok();
             }
@@ -89,72 +93,85 @@ namespace Mini_SSO.Controllers
         public async Task<IActionResult> Refresh()
         {
             var refreshToken = Request.Cookies[RefreshCookieName];
-            if (string.IsNullOrEmpty(refreshToken))
-            {
-                return Unauthorized();
-            }
+            var tokens = string.IsNullOrEmpty(refreshToken)
+                ? null
+                : await service.RefreshAsync(refreshToken, GetRefreshDays());
 
-            var refreshDays = GetRefreshDays();
-            var tokens = await service.RefreshAsync(refreshToken, refreshDays);
             if (tokens is null)
             {
-                Response.Cookies.Delete(
-                    RefreshCookieName,
-                    new CookieOptions { Path = RefreshCookiePath, Domain = GetCookieDomain() }
-                );
+                DeleteRefreshCookies();
                 return Unauthorized();
             }
 
-            AppendAuthCookie(tokens.AccessToken);
-            AppendRefreshCookie(tokens.RefreshToken, refreshDays);
+            AppendSessionCookies(tokens);
             return Ok();
         }
 
+        /// <summary>
+        /// 登出。刻意不加 [Authorize]：access token 過期之後使用者一樣要能登出，
+        /// 這時候靠 refresh cookie 把整條登入鏈作廢。手上兩種 token 都沒有也回 200
+        /// ——反正結果一樣是「已登出」。
+        /// </summary>
         [HttpPost("logout")]
-        [Authorize]
         [ApiAntiforgery]
         public async Task<IActionResult> Logout()
         {
-            var jti = User.FindFirstValue(JwtRegisteredClaimNames.Jti);
-            var expClaim = User.FindFirstValue(JwtRegisteredClaimNames.Exp);
+            string? jti = null;
+            string? sessionId = null;
+            DateTime? expiresAtUtc = null;
 
-            if (!string.IsNullOrEmpty(jti) && long.TryParse(expClaim, out var expUnixSeconds))
+            if (User.Identity?.IsAuthenticated == true)
             {
-                await service.RevokeTokenAsync(
-                    jti,
-                    DateTimeOffset.FromUnixTimeSeconds(expUnixSeconds).UtcDateTime
-                );
+                jti = User.FindFirstValue(JwtRegisteredClaimNames.Jti);
+                sessionId = GetSessionId(User);
+                if (long.TryParse(User.FindFirstValue(JwtRegisteredClaimNames.Exp), out var exp))
+                {
+                    expiresAtUtc = DateTimeOffset.FromUnixTimeSeconds(exp).UtcDateTime;
+                }
             }
 
-            var refreshToken = Request.Cookies[RefreshCookieName];
-            if (!string.IsNullOrEmpty(refreshToken))
-            {
-                await service.RevokeRefreshTokenAsync(refreshToken);
-            }
+            await service.LogoutAsync(jti, expiresAtUtc, sessionId, Request.Cookies[RefreshCookieName]);
 
-            // Delete() must be called with the exact same Domain/Path the cookie was
-            // set with (AppendAuthCookie/AppendRefreshCookie), or the browser treats
-            // it as a different cookie and silently keeps the original one around
-            // until it naturally expires — logout would look like it worked but the
-            // JWT would stay valid on every *.matthewyu.uk service.
-            Response.Cookies.Delete("token", new CookieOptions { Domain = GetCookieDomain() });
-            Response.Cookies.Delete(
-                RefreshCookieName,
-                new CookieOptions { Path = RefreshCookiePath, Domain = GetCookieDomain() }
-            );
+            DeleteSessionCookies();
             return Ok();
         }
 
+        /// <summary>
+        /// 登出全部裝置：讓這個帳號目前在所有瀏覽器／裝置上的登入全部失效
+        /// （包含現在這一個）。懷疑帳號被別人登入時用。
+        /// </summary>
+        [HttpPost("logout-all")]
+        [Authorize]
+        [ApiAntiforgery]
+        public async Task<IActionResult> LogoutAll()
+        {
+            if (GetUserId(User) is not { } userId)
+            {
+                return Unauthorized();
+            }
+
+            await service.RevokeAllSessionsAsync(userId);
+
+            DeleteSessionCookies();
+            return Ok();
+        }
+
+        // 註冊會寄一封驗證信到「呼叫的人指定的」信箱，所以跟另外兩支寄信端點
+        // 套用同一組限流，否則這支就是最方便的信件轟炸入口。
         [HttpPost("create")]
         [ApiAntiforgery]
+        [EnableRateLimiting("email")]
         public async Task<ActionResult> Create(CreateUserDto userDto)
         {
             await service.CreateUserAsync(userDto);
             return Ok();
         }
 
+        // 這支本質上就是在回答「這個帳號存不存在」（註冊表單即時檢查需要），
+        // 沒辦法做成不透露，只能限制查詢速度，讓它沒辦法拿來大量枚舉帳號。
         [HttpGet("valid/username")]
-        public async Task<bool> ValidUserName([FromQuery] string username)
+        [EnableRateLimiting("lookup")]
+        public async Task<bool> ValidUserName([FromQuery, StringLength(100, MinimumLength = 1)] string username)
         {
             bool isRepeat = await service.ValidUserName(username);
             return isRepeat;
@@ -270,11 +287,7 @@ namespace Mini_SSO.Controllers
         [Authorize]
         public async Task<ActionResult<CurrentUserDto>> Me()
         {
-            var userIdClaim =
-                User.FindFirstValue(ClaimTypes.NameIdentifier)
-                ?? User.FindFirstValue(JwtRegisteredClaimNames.Sub);
-
-            if (!Guid.TryParse(userIdClaim, out var userId))
+            if (GetUserId(User) is not { } userId)
             {
                 return Unauthorized();
             }
@@ -347,61 +360,171 @@ namespace Mini_SSO.Controllers
             }
 
             var userId = await service.ExternalLoginAsync(providerEnum, providerKey, email, name);
-            var refreshDays = GetRefreshDays();
-            var token = service.GenerateeToken(userId.ToString());
-            var refreshToken = await service.GenerateRefreshTokenAsync(userId, refreshDays);
-            AppendAuthCookie(token);
-            AppendRefreshCookie(refreshToken, refreshDays);
+            AppendSessionCookies(await service.IssueSessionAsync(userId, GetRefreshDays()));
 
             var frontendUrl = configuration["Frontend:RedirectUrl"];
             return string.IsNullOrWhiteSpace(frontendUrl) ? Ok() : Redirect(frontendUrl);
         }
 
-        private void AppendAuthCookie(string token)
+        public static Guid? GetUserId(ClaimsPrincipal user) =>
+            Guid.TryParse(
+                user.FindFirstValue(ClaimTypes.NameIdentifier)
+                    ?? user.FindFirstValue(JwtRegisteredClaimNames.Sub),
+                out var userId
+            )
+                ? userId
+                : null;
+
+        public static string? GetSessionId(ClaimsPrincipal user) =>
+            user.FindFirstValue(JwtRegisteredClaimNames.Sid) ?? user.FindFirstValue(ClaimTypes.Sid);
+
+        private void AppendSessionCookies(TokenPair tokens)
         {
+            DeleteLegacyRefreshCookie();
+            // 一定要排在下面真正那顆 refresh cookie「之前」：同名的 Set-Cookie，
+            // 瀏覽器是照順序處理的。
+            ExpireRefreshCookieVariants(includeCurrent: false);
+
             Response.Cookies.Append(
-                "token",
-                token,
+                AccessCookieName,
+                tokens.AccessToken,
                 new CookieOptions
                 {
                     HttpOnly = true,
-                    Secure = Request.IsHttps,
+                    Secure = UseSecureCookies(),
                     SameSite = SameSiteMode.Lax,
                     Domain = GetCookieDomain(),
                 }
             );
+
+            Response.Cookies.Append(
+                RefreshCookieName,
+                tokens.RefreshToken,
+                new CookieOptions
+                {
+                    HttpOnly = true,
+                    Secure = UseSecureCookies(),
+                    SameSite = SameSiteMode.Lax,
+                    // 限縮到 /api/auth/* 才會帶上這個 cookie，減少不必要的曝露面。
+                    Path = RefreshCookiePath,
+                    Expires = tokens.RefreshExpiresAt,
+                    // 預設「不」設 Domain：access token 要給父網域下的其他服務驗證
+                    // 身分所以共用，但 refresh token 只有 Mini-SSO 自己的 /refresh、
+                    // /logout 用得到。設了 Domain 的話，父網域下任何一個子站只要有
+                    // /api/auth/* 路徑，就會收到這顆可以用幾十天的 token。
+                    // 例外是「各個前端把 /api/auth 反向代理到自己網域底下」的部署：
+                    // 不共用的話每個前端各有一顆，換站之後就沒辦法自動續期。那種
+                    // 部署用 Cookie:RefreshDomain 明確指定要共用的父網域。
+                    Domain = GetRefreshCookieDomain(),
+                }
+            );
+        }
+
+        private void DeleteSessionCookies()
+        {
+            // Delete() must be called with the exact same Domain/Path the cookie was
+            // set with, or the browser treats it as a different cookie and silently
+            // keeps the original one around until it naturally expires — logout
+            // would look like it worked but the JWT would stay valid on every
+            // service under the shared parent domain.
+            Response.Cookies.Delete(AccessCookieName, new CookieOptions { Domain = GetCookieDomain() });
+            DeleteRefreshCookies();
+        }
+
+        private void DeleteRefreshCookies()
+        {
+            ExpireRefreshCookieVariants(includeCurrent: true);
+            DeleteLegacyRefreshCookie();
+        }
+
+        /// <summary>
+        /// refresh cookie 可能以三種 Domain 存在瀏覽器裡：沒有 Domain（只屬於這個
+        /// host）、Cookie:Domain、Cookie:RefreshDomain——設定改過之後，舊設定發出去
+        /// 的那顆還會留著。同名但 Domain 不同的 cookie 瀏覽器會「兩顆都送」，後端
+        /// 讀到哪顆不一定，讀到舊的那顆就會一直 401。所以發新的、或登出時，把不是
+        /// 目前設定的那幾種一起清掉。
+        ///
+        /// 用 Append 一顆已過期的 cookie 而不是 Response.Cookies.Delete()：Delete
+        /// 會順手把同名、同 Path 的其他 Set-Cookie 從回應裡拿掉，這裡要同時送出
+        /// 好幾顆同名的，不能被它吃掉。
+        /// </summary>
+        private void ExpireRefreshCookieVariants(bool includeCurrent)
+        {
+            // 瀏覽器沒帶 refresh cookie 來，就沒有舊的要清。
+            if (!includeCurrent && !Request.Cookies.ContainsKey(RefreshCookieName))
+            {
+                return;
+            }
+
+            var current = GetRefreshCookieDomain();
+            var variants = new HashSet<string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                null,
+                GetCookieDomain(),
+                current,
+            };
+
+            foreach (var domain in variants)
+            {
+                if (!includeCurrent && string.Equals(domain, current, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                Response.Cookies.Append(
+                    RefreshCookieName,
+                    string.Empty,
+                    new CookieOptions
+                    {
+                        HttpOnly = true,
+                        Secure = UseSecureCookies(),
+                        SameSite = SameSiteMode.Lax,
+                        Path = RefreshCookiePath,
+                        Domain = domain,
+                        Expires = DateTimeOffset.UnixEpoch,
+                    }
+                );
+            }
+        }
+
+        private void DeleteLegacyRefreshCookie()
+        {
+            if (Request.Cookies.ContainsKey(LegacyRefreshCookieName))
+            {
+                Response.Cookies.Delete(
+                    LegacyRefreshCookieName,
+                    new CookieOptions { Path = RefreshCookiePath, Domain = GetCookieDomain() }
+                );
+            }
+        }
+
+        // 正式環境一律加 Secure，不看這個請求本身是不是 HTTPS：原本是依
+        // Request.IsHttps 動態決定，但那個值來自反向代理轉來的 X-Forwarded-Proto，
+        // 只要有一個請求不小心走了 HTTP（或 header 沒轉好），登入 cookie 就會以
+        // 「可以走明文傳輸」的狀態發出去。只有本機開發（Development）才跟著請求走。
+        // 真的需要在正式環境走純 HTTP（例如內網測試）時，設 Cookie:AlwaysSecure=false。
+        private bool UseSecureCookies()
+        {
+            if (Request.IsHttps)
+            {
+                return true;
+            }
+
+            return configuration.GetValue<bool?>("Cookie:AlwaysSecure") ?? !environment.IsDevelopment();
         }
 
         // Mobile sessions get a longer runway before a full re-login is
         // needed — typing a password back in on a phone keyboard is enough
         // more annoying than on desktop that it's worth the two separate
-        // config knobs rather than one value for both. Computed once per
-        // request and threaded through explicitly (rather than each of
-        // AppendRefreshCookie/GenerateRefreshTokenAsync re-deriving it) so
-        // the cookie's expiry and the Redis TTL backing it can never drift
-        // apart from each other.
+        // config knobs rather than one value for both. The cookie's expiry
+        // comes back from AuthService (TokenPair.RefreshExpiresAt) rather than
+        // being re-derived here, so it can never drift apart from the Redis
+        // TTL backing it — including when the absolute session limit cuts it
+        // shorter than this many days.
         private int GetRefreshDays() =>
             IsMobileRequest()
                 ? configuration.GetValue("Jwt:RefreshExpireDaysMobile", 90)
                 : configuration.GetValue("Jwt:RefreshExpireDays", 30);
-
-        private void AppendRefreshCookie(string refreshToken, int refreshDays)
-        {
-            Response.Cookies.Append(
-                RefreshCookieName,
-                refreshToken,
-                new CookieOptions
-                {
-                    HttpOnly = true,
-                    Secure = Request.IsHttps,
-                    SameSite = SameSiteMode.Lax,
-                    // 限縮到 /api/auth/* 才會帶上這個 cookie，減少不必要的曝露面。
-                    Path = RefreshCookiePath,
-                    Expires = DateTimeOffset.UtcNow.AddDays(refreshDays),
-                    Domain = GetCookieDomain(),
-                }
-            );
-        }
 
         // 未設定時回傳 null（CookieOptions.Domain 預設行為，只回傳給發出 Cookie 的
         // 那個 host，本機開發不受影響）；設定後可讓同一個父網域下的其他子網域
@@ -409,6 +532,13 @@ namespace Mini_SSO.Controllers
         private string? GetCookieDomain()
         {
             var domain = configuration["Cookie:Domain"];
+            return string.IsNullOrWhiteSpace(domain) ? null : domain;
+        }
+
+        // 未設定（預設）= refresh cookie 只回給發出它的那個 host。
+        private string? GetRefreshCookieDomain()
+        {
+            var domain = configuration["Cookie:RefreshDomain"];
             return string.IsNullOrWhiteSpace(domain) ? null : domain;
         }
 
@@ -420,7 +550,9 @@ namespace Mini_SSO.Controllers
         // values to use for a cookie's lifetime, so a false positive/negative
         // on some obscure device just means that one login gets the other
         // tier's expiry, not a security or correctness issue worth a real
-        // dependency over.
+        // dependency over. (The User-Agent is client-controlled, so anyone can
+        // ask for the longer tier — Jwt:RefreshAbsoluteDays is what actually
+        // bounds how long a session can live.)
         private bool IsMobileRequest()
         {
             var ua = Request.Headers.UserAgent.ToString();

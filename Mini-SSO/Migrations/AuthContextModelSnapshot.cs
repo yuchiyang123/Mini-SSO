@@ -22,26 +22,6 @@ namespace Mini_SSO.Migrations
 
             SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
 
-            modelBuilder.Entity("Mini_SSO.Model.Entities.LoginAttempt", b =>
-                {
-                    b.Property<string>("IpAddress")
-                        .HasMaxLength(64)
-                        .HasColumnType("nvarchar(64)");
-
-                    b.Property<int>("FailedCount")
-                        .HasColumnType("int");
-
-                    b.Property<DateTime>("LastAttemptAt")
-                        .HasColumnType("datetime2");
-
-                    b.Property<DateTime?>("LockedUntil")
-                        .HasColumnType("datetime2");
-
-                    b.HasKey("IpAddress");
-
-                    b.ToTable("LoginAttempts");
-                });
-
             modelBuilder.Entity("Mini_SSO.Model.Entities.UserLogin", b =>
                 {
                     b.Property<int>("Provider")

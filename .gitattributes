@@ -1,0 +1,2 @@
+# shell script 進到容器裡執行，一定要是 LF（Windows 的 autocrlf 會把它變成 CRLF）。
+*.sh text eol=lf

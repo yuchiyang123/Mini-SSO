@@ -16,21 +16,58 @@ services:
     environment:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: ${SA_PASSWORD}
+    # 只綁在主機的 loopback：主機上的管理工具（SSMS 等）連 localhost:1433 還是
+    # 進得來，但區網／外網掃不到這個 port。api 是走 compose 內部網路連 db，
+    # 不靠這個對應。真的需要從別台機器連，再把 DB_BIND_ADDR 設成 0.0.0.0。
     ports:
-      - "1433:1433"
+      - "${DB_BIND_ADDR:-127.0.0.1}:${DB_PORT:-1433}:1433"
     volumes:
       - mssql-data:/var/opt/mssql
+    # 不只確認「SQL Server 連得上」，還要確認 Auth 資料庫真的可以用：SQL Server
+    # 重啟後，連線已經通了但既有的資料庫還要幾秒鐘做 recovery，這段時間去用它
+    # 會失敗（db-init、api 的 migration 都會遇到）。所以直接對 Auth 查一次，查
+    # 得到才算健康（狀態欄位在這段時間不可靠，實測過）。Auth 還不存在（全新
+    # 安裝）時視為健康，由 db-init 去建立。
     healthcheck:
       test:
         [
           "CMD-SHELL",
-          "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1' || exit 1",
+          "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -b -Q \"IF DB_ID('Auth') IS NOT NULL EXEC('SELECT TOP 1 1 FROM [Auth].sys.objects')\" > /dev/null || exit 1",
         ]
       interval: 10s
       timeout: 5s
       retries: 10
       start_period: 20s
     restart: unless-stopped
+
+  # 一次性工作：用 sa 建立（或更新）api 專用的低權限帳號，跑完就結束。
+  # sa 的密碼只有 db 和這個工作知道，api 容器裡完全沒有它。
+  db-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SA_PASSWORD: ${SA_PASSWORD}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?請先在 .env 設定 DB_APP_PASSWORD（api 專用的資料庫帳號密碼）}
+    volumes:
+      - ./db/init-app-user.sql:/init-app-user.sql:ro
+    entrypoint:
+      - /bin/bash
+      - -c
+      # 失敗會重試（最多約一分鐘）：這個工作失敗的話 api 不會啟動，不能因為
+      # 資料庫剛好還在忙就讓整個服務起不來。
+      - >-
+        for i in $$(seq 1 30); do
+        /opt/mssql-tools18/bin/sqlcmd -S db -U sa -P "$$SA_PASSWORD" -C -b
+        -v APP_PASSWORD="$$DB_APP_PASSWORD"
+        -i /init-app-user.sql && exit 0;
+        echo "db-init: database not ready yet, retrying in 2s ($$i/30)";
+        sleep 2;
+        done;
+        echo "db-init: giving up";
+        exit 1
+    restart: "no"
 
   api:
     build:
@@ -39,29 +76,41 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_HTTP_PORTS: "8080"
-      ConnectionStrings__DefaultConnection: "Server=db;Database=Auth;User ID=sa;Password=${SA_PASSWORD};TrustServerCertificate=True"
+      ConnectionStrings__DefaultConnection: "Server=db;Database=Auth;User ID=mini_sso_app;Password=${DB_APP_PASSWORD:?請先在 .env 設定 DB_APP_PASSWORD};TrustServerCertificate=True"
       Redis__ConnectionString: "redis:6379"
-      Jwt__Key: ${JWT_KEY}
+      Jwt__Key: ${JWT_KEY:-}
+      Jwt__PrivateKeyPem: ${JWT_PRIVATE_KEY_PEM:-}
       Jwt__Issuer: ${JWT_ISSUER}
       Jwt__Audience: ${JWT_AUDIENCE}
-      Jwt__ExpireMinutes: ${JWT_EXPIRE_MINUTES}
-      Jwt__RefreshExpireDays: ${JWT_REFRESH_EXPIRE_DAYS}
-      Jwt__RefreshExpireDaysMobile: ${JWT_REFRESH_EXPIRE_DAYS_MOBILE}
-      Cookie__Domain: ${COOKIE_DOMAIN}
-      Authentication__Google__ClientId: ${GOOGLE_CLIENT_ID}
-      Authentication__Google__ClientSecret: ${GOOGLE_CLIENT_SECRET}
-      Authentication__GitHub__ClientId: ${GITHUB_CLIENT_ID}
-      Authentication__GitHub__ClientSecret: ${GITHUB_CLIENT_SECRET}
+      Jwt__ExpireMinutes: ${JWT_EXPIRE_MINUTES:-60}
+      Jwt__RefreshExpireDays: ${JWT_REFRESH_EXPIRE_DAYS:-30}
+      Jwt__RefreshExpireDaysMobile: ${JWT_REFRESH_EXPIRE_DAYS_MOBILE:-90}
+      Jwt__RefreshAbsoluteDays: ${JWT_REFRESH_ABSOLUTE_DAYS:-180}
+      Cookie__Domain: ${COOKIE_DOMAIN:-}
+      Cookie__RefreshDomain: ${COOKIE_REFRESH_DOMAIN:-}
+      Cookie__AlwaysSecure: ${COOKIE_ALWAYS_SECURE:-true}
+      Authentication__Google__ClientId: ${GOOGLE_CLIENT_ID:-}
+      Authentication__Google__ClientSecret: ${GOOGLE_CLIENT_SECRET:-}
+      Authentication__GitHub__ClientId: ${GITHUB_CLIENT_ID:-}
+      Authentication__GitHub__ClientSecret: ${GITHUB_CLIENT_SECRET:-}
       Frontend__RedirectUrl: ${FRONTEND_REDIRECT_URL}
       Cors__AllowedOrigins: ${CORS_ALLOWED_ORIGINS}
-      Email__Resend__ApiKey: ${RESEND_API_KEY}
-      Email__Resend__From: ${RESEND_FROM}
-      Public__AuthBaseUrl: ${PUBLIC_AUTH_BASE_URL}
+      Email__Resend__ApiKey: ${RESEND_API_KEY:-}
+      Email__Resend__From: ${RESEND_FROM:-}
+      Public__AuthBaseUrl: ${PUBLIC_AUTH_BASE_URL:-}
+      Seed__CreateDefaultAdmin: ${SEED_CREATE_DEFAULT_ADMIN:-false}
+      Seed__AdminUserName: ${SEED_ADMIN_USERNAME:-}
+      Seed__AdminPassword: ${SEED_ADMIN_PASSWORD:-}
+      Seed__AdminEmail: ${SEED_ADMIN_EMAIL:-}
+      OpenApi__Enabled: ${OPENAPI_ENABLED:-false}
+      AllowedHosts: ${ALLOWED_HOSTS:-*}
     # 不對外開 port：只讓同一個 compose 網路內的 nginx 進得來，
     # 外部一律要走 nginx，Program.cs 的 UseForwardedHeaders 也是基於這個前提設計的。
     expose:
@@ -79,10 +128,22 @@ services:
     depends_on:
       api:
         condition: service_healthy
+    environment:
+      # 額外信任的上一層代理（逗號分隔的 IP／CIDR），見 nginx/trusted-proxies.sh。
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/trusted-proxies.sh:/trusted-proxies.sh:ro
+    # 先產生「信任的代理」名單（會偵測這個容器實際所在的網段），再啟動 nginx。
+    command: ["/bin/sh", "-c", "sh /trusted-proxies.sh && exec nginx -g 'daemon off;'"]
+    # 預設只綁主機的 loopback：對外應該只有 Cloudflare Tunnel／上一層反向代理
+    # （跑在同一台主機上）這一條路進來。綁在所有網卡上的話，同一個區網的人可以
+    # 繞過上一層直接連這個 port。
+    # 例外：同一台主機上有「其他 compose 專案的容器」要透過 host.docker.internal
+    # 連進來（例如各個前端的 nginx 把 /api/auth 轉過來）時，127.0.0.1 它們連不到，
+    # 要把 NGINX_BIND_ADDR 設成 0.0.0.0（或 Docker bridge 的 IP）。
     ports:
-      - "12080:80"
+      - "${NGINX_BIND_ADDR:-127.0.0.1}:${NGINX_PORT:-12080}:80"
     restart: unless-stopped
 
 volumes:

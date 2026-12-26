@@ -1,4 +1,4 @@
-﻿using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.AspNetCore.Diagnostics;
 using Mini_SSO.Common.Exceptions;
 
 namespace Mini_SSO.Middleware
@@ -12,7 +12,20 @@ namespace Mini_SSO.Middleware
             CancellationToken ct
         )
         {
-            logger.LogError(ex, "Unhandled exception for {Path}", ctx.Request.Path);
+            // 密碼打錯、驗證失敗、被限流這些是「預期內的拒絕」，不是程式出錯：記一行
+            // 就好，不要每次都印整段 stack trace 把真正的錯誤淹沒。
+            if (ex is DomainNotFoundException or DomainValidationException or TooManyRequestsException)
+            {
+                logger.LogInformation(
+                    "Request rejected for {Path}: {Reason}",
+                    ctx.Request.Path,
+                    ex.GetType().Name
+                );
+            }
+            else
+            {
+                logger.LogError(ex, "Unhandled exception for {Path}", ctx.Request.Path);
+            }
 
             if (ex is TooManyRequestsException tooMany)
             {

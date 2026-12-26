@@ -23,6 +23,16 @@ jobs:
       - name: Restore dependencies
         run: dotnet restore Mini-SSO.sln
 
+      # 相依套件（含間接相依）只要有已知弱點就讓 CI 失敗，不要等到有人想起來
+      # 手動檢查才發現。
+      - name: Check for vulnerable packages
+        run: |
+          dotnet list Mini-SSO.sln package --vulnerable --include-transitive 2>&1 | tee vulnerable.txt
+          if grep -q "has the following vulnerable packages" vulnerable.txt; then
+            echo "::error::Vulnerable NuGet packages found — see the log above."
+            exit 1
+          fi
+
       - name: Build
         run: dotnet build Mini-SSO.sln --configuration Release --no-restore
 
