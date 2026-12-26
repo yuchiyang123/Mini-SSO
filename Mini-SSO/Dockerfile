@@ -13,7 +13,7 @@ EXPOSE 8081
 
 
 # 此階段是用來組建服務專案
-FROM mcr.microsoft.com/dotnet/sdk:9.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 ARG BUILD_CONFIGURATION=Release
 WORKDIR /src
 COPY ["Mini-SSO/Mini-SSO.csproj", "Mini-SSO/"]
